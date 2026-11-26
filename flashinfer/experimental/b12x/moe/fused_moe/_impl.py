@@ -8755,6 +8755,7 @@ def _plan_full_rotation_w4a16_launches(
         def compile_fused(token_count: int, broadcast_suh: bool) -> object:
             use_direct = bool(
                 caps.decode_config.w4a16_route_mode == "direct"
+                and not core_plan.intermediate_hadamard
                 and 1 <= token_count <= 8
                 and not caps.collect_activation_amax
                 and not caps.apply_router_weight_on_input
