@@ -10,6 +10,7 @@ import torch
 from b12x.moe._shared.trellis_codebooks import (
     MCG,
     LUT_E4M3,
+    MUL1_E4M3,
     normalize_codebook,
     validate_codebook_bits,
 )
@@ -150,6 +151,7 @@ class TrellisWeightState:
     down_svh: torch.Tensor | None = None
     intermediate_hadamard: bool = False
     tile_config: tuple[int, int, int, int] | None = None
+    fc2_bits: int | None = None
 
 
 @dataclass(frozen=True)
@@ -191,6 +193,12 @@ class PreparedW4A16MoeWeights:
     @property
     def trellis_bits(self) -> int:
         return 3 if self.trellis is None else self.trellis.bits
+
+    @property
+    def fc2_trellis_bits(self) -> int:
+        if self.trellis is None or self.trellis.fc2_bits is None:
+            return self.trellis_bits
+        return int(self.trellis.fc2_bits)
 
     @property
     def fc1_trellis_pair_kind(self) -> str | None:
@@ -1514,6 +1522,7 @@ def prepare_trellis256_moe_weights(
     params_dtype: torch.dtype = torch.bfloat16,
     w13_layout: str = "packed",
     trellis_bits: int | None = None,
+    fc2_trellis_bits: int | None = None,
     dummy_scale: torch.Tensor | None = None,
     codebook: str | int = "mcg",
     gate_suh: torch.Tensor | None = None,
@@ -1557,6 +1566,20 @@ def prepare_trellis256_moe_weights(
         raise ValueError(
             "trellis_t256 bits must be one of 2, 3, 4, 5, or 6, "
             f"got {requested_trellis_bits}"
+        )
+    requested_fc2_bits = (
+        None if fc2_trellis_bits is None else int(fc2_trellis_bits)
+    )
+    if requested_fc2_bits is not None and requested_fc2_bits not in (
+        2,
+        3,
+        4,
+        5,
+        6,
+    ):
+        raise ValueError(
+            "trellis_t256 fc2_trellis_bits must be one of 2, 3, 4, 5, or 6, "
+            f"got {requested_fc2_bits}"
         )
     if num_experts <= 0:
         raise ValueError(f"trellis_t256 requires num_experts > 0, got {num_experts}")
@@ -1621,6 +1644,7 @@ def prepare_trellis256_moe_weights(
     synthetic = not have_w13
     if synthetic:
         resolved_trellis_bits = requested_trellis_bits or 3
+        resolved_fc2_bits = requested_fc2_bits or resolved_trellis_bits
         if device is None:
             raise ValueError(
                 "device is required when synthesizing trellis_t256 oracle weights"
@@ -1657,7 +1681,7 @@ def prepare_trellis256_moe_weights(
             num_experts,
             intermediate_size // 16,
             hidden_size // 16,
-            8 * resolved_trellis_bits,
+            8 * resolved_fc2_bits,
         )
         packed_w13 = _trellis256_random_native_tensor(
             w13_i32_shape, device=resolved_device, generator=generator
@@ -1669,15 +1693,22 @@ def prepare_trellis256_moe_weights(
         assert w13 is not None and w2 is not None
         w13_bits = _trellis256_bits_from_native_tensor(w13, name="w13")
         w2_bits = _trellis256_bits_from_native_tensor(w2, name="w2")
-        if w13_bits != w2_bits:
+        if requested_fc2_bits is None and w13_bits != w2_bits:
             raise ValueError(
                 f"trellis_t256 w13/w2 bitrate mismatch: {w13_bits} vs {w2_bits}"
             )
         resolved_trellis_bits = w13_bits
-        if resolved_trellis_bits not in (2, 3, 4, 5, 6):
+        resolved_fc2_bits = w2_bits
+        if resolved_trellis_bits not in (2, 3, 4, 5, 6) or resolved_fc2_bits not in (
+            2,
+            3,
+            4,
+            5,
+            6,
+        ):
             raise ValueError(
                 "trellis_t256 tensors must encode 2, 3, 4, 5, or "
-                f"6 bpw, got {resolved_trellis_bits}"
+                f"6 bpw, got {resolved_trellis_bits}/{resolved_fc2_bits}"
             )
         if (
             requested_trellis_bits is not None
@@ -1686,6 +1717,14 @@ def prepare_trellis256_moe_weights(
             raise ValueError(
                 "explicit trellis_bits disagrees with native tensor shape: "
                 f"requested={requested_trellis_bits}, inferred={resolved_trellis_bits}"
+            )
+        if (
+            requested_fc2_bits is not None
+            and requested_fc2_bits != resolved_fc2_bits
+        ):
+            raise ValueError(
+                "explicit fc2_trellis_bits disagrees with native w2 shape: "
+                f"requested={requested_fc2_bits}, inferred={resolved_fc2_bits}"
             )
         resolved_device = w13.device
         if resolved_device.type != "cuda":
@@ -1737,7 +1776,7 @@ def prepare_trellis256_moe_weights(
             w2,
             name="w2",
             expected_prefix_shape=expected_w2_prefix,
-            trellis_bits=resolved_trellis_bits,
+            trellis_bits=resolved_fc2_bits,
             device=resolved_device,
         )
 
@@ -1849,6 +1888,8 @@ def prepare_trellis256_moe_weights(
             )
 
     validate_codebook_bits(normalized_codebook, resolved_trellis_bits)
+    if resolved_fc2_bits != resolved_trellis_bits:
+        validate_codebook_bits(normalized_codebook, resolved_fc2_bits)
     if dummy_scale is None:
         dummy_scale = torch.zeros(4, dtype=torch.uint8, device=resolved_device)
     else:
@@ -1905,6 +1946,11 @@ def prepare_trellis256_moe_weights(
             intermediate_rotations=intermediate_rotations,
             down_svh=down_svh,
             tile_config=tile_config,
+            fc2_bits=(
+                None
+                if resolved_fc2_bits == resolved_trellis_bits
+                else resolved_fc2_bits
+            ),
         ),
     )
 
@@ -1915,21 +1961,27 @@ def _trellis256_marker_codebook(
     mul1_e4m3: torch.Tensor | None,
     codebook: str | None,
 ) -> str:
-    if mul1_e4m3 is not None:
-        raise ValueError(
-            "the MUL1 runtime marker is not supported; use the mcg or lut_e4m3 codebook"
-        )
+    if mcg is not None and mul1_e4m3 is not None:
+        raise ValueError("trellis256 cannot specify both mcg and mul1_e4m3 markers")
     marker_codebook: str | None = None
-    if mcg is not None:
-        if not isinstance(mcg, torch.Tensor):
-            marker_value = int(mcg) & 0xFFFFFFFF
+    marker_tensor = mcg if mcg is not None else mul1_e4m3
+    if marker_tensor is not None:
+        if not isinstance(marker_tensor, torch.Tensor):
+            marker_value = int(marker_tensor) & 0xFFFFFFFF
         else:
-            if mcg.numel() != 1 or mcg.dtype not in (torch.int32, torch.uint32):
+            if marker_tensor.numel() != 1 or marker_tensor.dtype not in (
+                torch.int32,
+                torch.uint32,
+            ):
                 raise ValueError(
-                    "trellis256 mcg marker must be a scalar int32/uint32 tensor"
+                    "trellis256 codebook marker must be a scalar int32/uint32 tensor"
                 )
-            marker_value = int(mcg.item()) & 0xFFFFFFFF
+            marker_value = int(marker_tensor.item()) & 0xFFFFFFFF
         marker_codebook = _normalize_trellis256_codebook(marker_value)
+        if mul1_e4m3 is not None and marker_codebook != MUL1_E4M3:
+            raise ValueError(
+                f"trellis256 mul1_e4m3 marker disagrees with multiplier: {marker_codebook!r}"
+            )
     explicit = None if codebook is None else _normalize_trellis256_codebook(codebook)
     if (
         marker_codebook is not None
@@ -2258,6 +2310,7 @@ def _finalize_prepared_trellis_weights(
     workspace: torch.Tensor | None,
     codebook: str,
     trellis_bits: int,
+    fc2_trellis_bits: int | None = None,
     fc1_pair_kind: str | None,
     fc2_pair_kind: str | None,
     fc1_pair_modes: torch.Tensor | None,
@@ -2360,6 +2413,11 @@ def _finalize_prepared_trellis_weights(
             down_svh=down_svh,
             intermediate_hadamard=intermediate_hadamard,
             tile_config=tile_config,
+            fc2_bits=(
+                None
+                if fc2_trellis_bits is None or int(fc2_trellis_bits) == int(trellis_bits)
+                else int(fc2_trellis_bits)
+            ),
         ),
     )
 

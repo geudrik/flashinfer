@@ -32,8 +32,16 @@ class TrellisStaging:
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"TrellisStaging.{name} must be a positive integer")
 
-    def batch_size(self, *, slots: int, hidden_size: int, bits: int) -> int:
-        expert_bytes = slots * 3 * (hidden_size // 16) * 64 * bits
+    def batch_size(
+        self,
+        *,
+        slots: int,
+        hidden_size: int,
+        bits: int,
+        fc2_bits: int | None = None,
+    ) -> int:
+        down_bits = bits if fc2_bits is None else fc2_bits
+        expert_bytes = slots * (hidden_size // 16) * 64 * (2 * bits + down_bits)
         if expert_bytes <= 0:
             raise ValueError("trellis staging geometry must be positive")
         count = min(self.max_experts, self.max_bytes // expert_bytes)
@@ -43,6 +51,90 @@ class TrellisStaging:
                 f"max_bytes={self.max_bytes} is insufficient"
             )
         return count
+
+
+def assemble_projection_uniform_slots(
+    codes: torch.Tensor,
+    *,
+    num_experts: int,
+    hidden_size: int,
+    fc1_bits: int,
+    fc2_bits: int,
+    device: torch.device | str,
+    staging: TrellisStaging = TrellisStaging(),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Assemble FC1/FC2 int16 carriers when gate/up share ``fc1_bits`` and down uses ``fc2_bits``."""
+
+    if fc1_bits == fc2_bits:
+        return assemble_uniform_slots(
+            codes,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            bits=fc1_bits,
+            device=device,
+            staging=staging,
+        )
+    device = torch.device(device)
+    if codes.dtype != torch.uint8 or codes.ndim != 2 or codes.shape[0] == 0:
+        raise ValueError("codes must be nonempty uint8 [slots,payload_bytes]")
+    if hidden_size <= 0 or hidden_size % 32 or num_experts <= 0:
+        raise ValueError("trellis assembly requires E > 0 and H divisible by 32")
+    if fc1_bits not in (2, 3, 4, 5, 6) or fc2_bits not in (2, 3, 4, 5, 6):
+        raise ValueError("trellis assembly supports symmetric rates K2 through K6")
+    if codes.device.type not in ("cpu", "cuda"):
+        raise ValueError("trellis payload must reside on CPU or CUDA")
+    if codes.device.type == "cuda" and codes.device != device:
+        raise ValueError("CUDA trellis payload must reside on its destination device")
+    slots = codes.shape[0]
+    hidden_tiles = hidden_size // 16
+    fc1_section = hidden_tiles * 64 * fc1_bits
+    fc2_section = hidden_tiles * 64 * fc2_bits
+    expert_stride = 2 * fc1_section + fc2_section
+    payload = num_experts * expert_stride
+    if codes.shape[1] != payload or codes.stride(1) != 1:
+        raise ValueError(f"codes must have {payload} contiguous bytes per logical row")
+    batch_size = staging.batch_size(
+        slots=slots, hidden_size=hidden_size, bits=fc1_bits, fc2_bits=fc2_bits
+    )
+    w13 = torch.empty(
+        (2, num_experts, hidden_tiles, 2 * slots, 16 * fc1_bits),
+        dtype=torch.int16,
+        device=device,
+    )
+    w2 = torch.empty(
+        (num_experts, 2 * slots, hidden_tiles, 16 * fc2_bits),
+        dtype=torch.int16,
+        device=device,
+    )
+    bundles = codes.unflatten(1, (num_experts, expert_stride))
+    for first in range(0, num_experts, batch_size):
+        count = min(batch_size, num_experts - first)
+        raw = bundles[:, first : first + count].contiguous().to(device=device)
+        fc1_chunk = (
+            raw[:, :, : 2 * fc1_section]
+            .contiguous()
+            .view(torch.int16)
+            .reshape(slots, count, 2, 2, hidden_tiles, 16 * fc1_bits)
+        )
+        for matrix in range(2):
+            w13[matrix, first : first + count].copy_(
+                fc1_chunk[:, :, matrix]
+                .permute(1, 3, 0, 2, 4)
+                .reshape(count, hidden_tiles, 2 * slots, 16 * fc1_bits)
+            )
+        fc2_chunk = (
+            raw[:, :, 2 * fc1_section :]
+            .contiguous()
+            .view(torch.int16)
+            .reshape(slots, count, 2, hidden_tiles, 16 * fc2_bits)
+        )
+        w2[first : first + count].copy_(
+            fc2_chunk.permute(1, 0, 2, 3, 4).reshape(
+                count, 2 * slots, hidden_tiles, 16 * fc2_bits
+            )
+        )
+        del raw, fc1_chunk, fc2_chunk
+    return w13, w2
 
 
 def assemble_uniform_slots(

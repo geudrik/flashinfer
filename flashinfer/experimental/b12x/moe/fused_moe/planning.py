@@ -162,6 +162,17 @@ class WeightPlan:
     scale_compression: str | None = None
 
 
+def _source_recipe(source: WeightSource, mode: ActivationMode) -> str:
+    """Map any weight source and activation mode to its canonical quant recipe."""
+    if isinstance(source, (TrellisSource, TrellisConfig)):
+        if mode is ActivationMode.A16:
+            return "w4a16"
+        if mode is ActivationMode.A8:
+            return "w4a8_mx"
+        raise ValueError("Trellis weights support only A8 or A16 activations")
+    return _packed_recipe(source, mode)
+
+
 def _packed_recipe(source: PackedSource, mode: ActivationMode) -> str:
     """Map a packed source format and activation mode to its quant recipe."""
     source_format = source.format.value
@@ -346,8 +357,8 @@ def plan_weights(
         config = source.config
         if activation.a16_max_tokens:
             raise ValueError("A16 token cutoff requires ModelOpt NVFP4 weights")
-        if activation.mode is not ActivationMode.A16:
-            raise ValueError("Trellis fused MoE requires A16 activations")
+        if activation.mode not in (ActivationMode.A8, ActivationMode.A16):
+            raise ValueError("Trellis fused MoE requires A8 or A16 activations")
         if constraints.required_packing not in {None, WeightPacking.TRELLIS_NATIVE}:
             raise ValueError("Trellis weights require trellis_native packing")
         _validate_trellis_runtime(
@@ -370,8 +381,40 @@ def plan_weights(
             config.codebook.value == "mcg" and source.uniform_bits is None
         ):
             raise ValueError("rotation_dtype requires a uniform full-rotation path")
-        recipe = "w4a16"
+        if activation.mode is ActivationMode.A8:
+            if config.codebook.value not in ("lut_e4m3", "mul1_e4m3"):
+                raise ValueError(
+                    f"Trellis codebook {config.codebook.value!r} requires A16 activations"
+                )
+            if source.uniform_bits is None:
+                raise ValueError(
+                    "Non-uniform per-expert trellis rates require A16 activations"
+                )
+            if expert.kind != "none":
+                raise ValueError(
+                    "Trellis intermediate_hadamard requires A16 activations"
+                )
+            if activation.io_dtype is not torch.bfloat16:
+                raise ValueError("Trellis A8 execution requires BF16 activations")
+            if geometry.hidden_size % 128 != 0 or geometry.intermediate_size % 128 != 0:
+                raise ValueError(
+                    "Trellis A8 execution requires hidden_size and intermediate_size "
+                    "multiples of 128"
+                )
+            recipe = "w4a8_mx"
+            planned_modes: str | tuple[str, ...] = ("w4a8_mx", "w4a16")
+        else:
+            recipe = "w4a16"
+            planned_modes = "w4a16"
         bits = source.uniform_bits or 3
+        broadcast_suh = (
+            config.scale.input_scales.vectors.value != "per_expert"
+            and config.scale.input_scales.gains.value != "per_expert"
+        )
+        broadcast_svh = (
+            config.scale.output_scales.vectors.value != "per_expert"
+            and config.scale.output_scales.gains.value != "per_expert"
+        )
         # Match the native K2 intermediate-Hadamard and projection-tiered
         # geometries; container identity does not select an execution policy.
         tile_config = (
@@ -379,10 +422,16 @@ def plan_weights(
             if expert.kind == "intermediate_hadamard" and bits == 2
             else (128, 256, 64, 256)
             if config.codebook.value == "mcg" and source.uniform_bits is None
+            else (128, 128, 64, 256)
+            if (
+                geometry.intermediate_size % 256 != 0
+                and geometry.intermediate_size % 128 == 0
+                and geometry.hidden_size % 128 == 0
+            )
             else (64, 256, 64, 256)
         )
         raw_plan = plan_b12x_fp4_moe_weights(
-            quant_modes=recipe,
+            quant_modes=planned_modes,
             source_format="b12x_trellis",
             activation=activation.nonlinearity,
             params_dtype=activation.io_dtype,
@@ -392,6 +441,7 @@ def plan_weights(
             w13_layout="w31",
             w4a16_layout="trellis_native",
             trellis_bits=bits,
+            fc2_trellis_bits=source.fc2_uniform_bits,
             trellis_tile_config=tile_config,
             intermediate_hadamard=expert.kind == "intermediate_hadamard",
             trellis_codebook=config.codebook.value,
@@ -401,6 +451,9 @@ def plan_weights(
                 if expert.kind == "none"
                 else (expert.pre_block_size, expert.post_block_size)
             ),
+            trellis_full_rotation=True,
+            trellis_broadcast_suh=broadcast_suh,
+            trellis_broadcast_svh=broadcast_svh,
         )
     else:
         raise TypeError("source must be a PackedSource, TrellisConfig or TrellisSource")

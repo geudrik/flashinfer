@@ -10,6 +10,7 @@ from typing import Any, Mapping
 class TrellisCodebook(str, Enum):
     MCG = "mcg"
     LUT_E4M3 = "lut_e4m3"
+    MUL1_E4M3 = "mul1_e4m3"
     LUT_FP16 = "lut_fp16"
 
 

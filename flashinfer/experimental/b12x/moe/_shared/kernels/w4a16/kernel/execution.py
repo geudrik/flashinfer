@@ -614,9 +614,10 @@ def run_w4a16_moe(
         element_dtype = _normalize_element_dtype(prepared_dtype)
         if element_dtype != "fp16":
             raise TypeError("full_rotation requires fp16 prepared weights/scratch")
-        if output.dtype != torch.float32:
+        if output.dtype not in (torch.float32, torch.bfloat16, torch.float16):
             raise TypeError(
-                f"full_rotation output must be torch.float32, got {output.dtype}"
+                "full_rotation output must be torch.float32, torch.bfloat16, "
+                f"or torch.float16, got {output.dtype}"
             )
     else:
         element_dtype = rotation_input_dtype
@@ -632,6 +633,7 @@ def run_w4a16_moe(
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
     trellis_bits = int(getattr(prepared, "trellis_bits", 3))
+    fc2_trellis_bits = int(getattr(prepared, "fc2_trellis_bits", trellis_bits))
     intermediate_hadamard = bool(getattr(prepared, "intermediate_hadamard", False))
     trellis_codebook = str(
         getattr(prepared, "trellis_codebook", None) or LUT_E4M3
@@ -644,10 +646,10 @@ def run_w4a16_moe(
     if (fc1_trellis_pair_kind is None) != (fc2_trellis_pair_kind is None):
         raise ValueError("prepared trellis pair weights have incomplete pair metadata")
     if weight_layout == "trellis_t256":
-        if trellis_bits not in _TRELLIS256_BITS:
+        if trellis_bits not in _TRELLIS256_BITS or fc2_trellis_bits not in _TRELLIS256_BITS:
             raise ValueError(
                 f"prepared trellis_t256 bitrate must be in {_TRELLIS256_BITS}, "
-                f"got {trellis_bits}"
+                f"got {trellis_bits}/{fc2_trellis_bits}"
             )
         if trellis_codebook not in _TRELLIS256_CODEBOOKS:
             raise NotImplementedError(
@@ -836,7 +838,12 @@ def run_w4a16_moe(
                     f"got {tuple(table.shape)}/{table.dtype}/{table.device}/"
                     f"contiguous={table.is_contiguous()}"
                 )
-        required_a = m * topk * hidden_size
+        required_a = (
+            m * hidden_size
+            if suh_gate_table.numel() == hidden_size
+            and suh_up_table.numel() == hidden_size
+            else m * topk * hidden_size
+        )
         for name, scratch in (
             ("rotation_a_gate", rotation_a_gate),
             ("rotation_a_up", rotation_a_up),
@@ -1053,10 +1060,12 @@ def run_w4a16_moe(
 
     mapped_direct = expert_map is not None
     direct_m_cap = (
-        _W4A16_SMALL_M_DIRECT_MAX_M if mapped_direct else _MAX_DIRECT_TOPK_ROUTE_M
+        _W4A16_SMALL_M_DIRECT_MAX_M
+        if mapped_direct or (full_rotation and weight_layout == "trellis_t256")
+        else _MAX_DIRECT_TOPK_ROUTE_M
     )
     direct_layout_ok = weight_layout in {"packed", "iq2_xs", "iq2_xxs", "q8_0"} or (
-        mapped_direct and full_rotation and weight_layout == "trellis_t256"
+        full_rotation and weight_layout == "trellis_t256"
     )
     direct_topk_eligible = (
         (not collect_activation_amax)
@@ -1278,6 +1287,7 @@ def run_w4a16_moe(
             scale_format=scale_format,
             w13_layout=w13_layout,
             trellis_bits=trellis_bits,
+            fc2_trellis_bits=fc2_trellis_bits,
             trellis_codebook=trellis_codebook,
             fc1_trellis_pair_kind=fc1_trellis_pair_kind,
             fc2_trellis_pair_kind=fc2_trellis_pair_kind,
@@ -1325,6 +1335,7 @@ def run_w4a16_moe(
             scale_format,
             w13_layout,
             trellis_bits,
+            fc2_trellis_bits,
             trellis_codebook,
             fc1_trellis_pair_kind,
             fc2_trellis_pair_kind,
@@ -1364,6 +1375,14 @@ def run_w4a16_moe(
                 else "packed",
             ),
             int(getattr(fused_launch, "trellis_bits", 3)),
+            int(
+                getattr(
+                    fused_launch,
+                    "fc2_trellis_bits",
+                    getattr(fused_launch, "trellis_bits", 3),
+                )
+                or int(getattr(fused_launch, "trellis_bits", 3))
+            ),
             str(
                 getattr(
                     fused_launch,
@@ -1683,6 +1702,7 @@ def run_w4a16_moe(
             intermediate_rotation=_intermediate_rotation,
             a_input_up=launch_a_up,
             trellis_bits=trellis_bits,
+            fc2_trellis_bits=fc2_trellis_bits,
             trellis_codebook=trellis_codebook,
             fc1_trellis_pair_kind=fc1_trellis_pair_kind,
             fc2_trellis_pair_kind=fc2_trellis_pair_kind,

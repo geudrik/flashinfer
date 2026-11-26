@@ -33,8 +33,9 @@ from enum import Enum
 
 from .trellis_codebooks import (
     CODEBOOKS as _TRELLIS_CODEBOOKS,
-    MCG as _TRELLIS_MCG,
     LUT_E4M3 as _TRELLIS_LUT_E4M3,
+    MCG as _TRELLIS_MCG,
+    MUL1_E4M3 as _TRELLIS_MUL1_E4M3,
     validate_codebook_bits as _validate_trellis_codebook_bits,
 )
 
@@ -187,7 +188,7 @@ _TRELLIS_SOURCE_FORMATS = frozenset({"b12x_trellis", "exl3"})
 _SOURCES_BY_QUANT_MODE = {
     "nvfp4": frozenset({"modelopt_nvfp4"}),
     "w4a8_nvfp4": frozenset({"modelopt_nvfp4"}),
-    "w4a8_mx": frozenset({"fp4_e8m0_k32", "exl3"}),
+    "w4a8_mx": frozenset({"fp4_e8m0_k32", "b12x_trellis", "exl3"}),
     # The packed MX-FP6 source is exclusive to the w6a8_mx recipe.
     "w4a16": frozenset(
         {
@@ -304,6 +305,7 @@ class MoEWeightPreparationPlan:
     scale_layouts: frozenset[PreparedScaleLayout]
     storage_policy: WeightStoragePolicy
     trellis_bits: int | None = None
+    fc2_trellis_bits: int | None = None
     trellis_tile_config: tuple[int, int, int, int] | None = None
     intermediate_hadamard: bool = False
     # Trellis declarations used by preparation and private kernel planning.
@@ -311,6 +313,9 @@ class MoEWeightPreparationPlan:
     trellis_rate_granularity: str | None = None
     trellis_pair_kinds: frozenset[str] | None = None
     intermediate_hadamard_blocks: tuple[int, int] | None = None
+    trellis_full_rotation: bool = False
+    trellis_broadcast_suh: bool = False
+    trellis_broadcast_svh: bool = False
     csf_inline_scales: bool = False
 
     def __post_init__(self) -> None:
@@ -342,8 +347,20 @@ class MoEWeightPreparationPlan:
         object.__setattr__(
             self, "intermediate_hadamard", bool(self.intermediate_hadamard)
         )
+        object.__setattr__(
+            self, "trellis_full_rotation", bool(self.trellis_full_rotation)
+        )
+        object.__setattr__(
+            self, "trellis_broadcast_suh", bool(self.trellis_broadcast_suh)
+        )
+        object.__setattr__(
+            self, "trellis_broadcast_svh", bool(self.trellis_broadcast_svh)
+        )
         if self.source_format in _TRELLIS_SOURCE_FORMATS:
             bits = 3 if self.trellis_bits is None else int(self.trellis_bits)
+            fc2_bits = (
+                None if self.fc2_trellis_bits is None else int(self.fc2_trellis_bits)
+            )
             codebook = (
                 None
                 if self.trellis_codebook is None
@@ -356,7 +373,9 @@ class MoEWeightPreparationPlan:
                     f"{self.trellis_codebook!r}"
                 )
             _validate_trellis_codebook_bits(codebook, bits)
-            if codebook == "mcg" and bits == 2:
+            if fc2_bits is not None:
+                _validate_trellis_codebook_bits(codebook, fc2_bits)
+            if codebook == "mcg" and (bits == 2 or fc2_bits == 2):
                 raise ValueError("MCG Trellis weights require trellis_bits>=3")
             object.__setattr__(self, "trellis_codebook", codebook)
             tile_config = self.trellis_tile_config or (64, 256, 64, 256)
@@ -368,6 +387,7 @@ class MoEWeightPreparationPlan:
                     "trellis_tile_config must contain four positive multiples of 16"
                 )
             object.__setattr__(self, "trellis_bits", bits)
+            object.__setattr__(self, "fc2_trellis_bits", fc2_bits)
             object.__setattr__(self, "trellis_tile_config", tile_config)
             granularity = (
                 "uniform"
@@ -390,7 +410,7 @@ class MoEWeightPreparationPlan:
                         "intermediate-Hadamard trellis execution is qualified "
                         "only for uniform rate granularity"
                     )
-                if bits != 3:
+                if bits != 3 or fc2_bits not in (None, 3):
                     raise ValueError(
                         "per-expert-pair Trellis rates require the "
                         "trellis_bits=3 base specialization"
@@ -419,9 +439,13 @@ class MoEWeightPreparationPlan:
                     raise ValueError(
                         "intermediate-Hadamard trellis execution requires uniform rates"
                     )
-                if self.trellis_codebook != _TRELLIS_MCG:
+                if self.trellis_codebook != _TRELLIS_MCG and not (
+                    self.trellis_codebook in {_TRELLIS_LUT_E4M3, _TRELLIS_MUL1_E4M3}
+                    and fc2_bits is not None
+                ):
                     raise ValueError(
-                        "per-expert-projection trellis rates require the mcg codebook"
+                        "per-expert-projection trellis rates require the mcg codebook "
+                        "or explicit dual-width fc2_trellis_bits"
                     )
                 if pair_kinds is not None:
                     raise ValueError(
@@ -461,12 +485,16 @@ class MoEWeightPreparationPlan:
             object.__setattr__(self, "intermediate_hadamard_blocks", blocks)
         elif (
             self.trellis_bits is not None
+            or self.fc2_trellis_bits is not None
             or self.trellis_tile_config is not None
             or self.intermediate_hadamard
             or self.trellis_codebook is not None
             or self.trellis_rate_granularity is not None
             or self.trellis_pair_kinds is not None
             or self.intermediate_hadamard_blocks is not None
+            or self.trellis_full_rotation
+            or self.trellis_broadcast_suh
+            or self.trellis_broadcast_svh
         ):
             raise ValueError("trellis storage settings require a trellis source format")
         for name in ("num_experts", "hidden_size", "intermediate_size"):
@@ -787,12 +815,16 @@ def plan_moe_weight_preparation(
     intermediate_size: int,
     w4a16_layout: PreparedWeightLayout | str | None = None,
     trellis_bits: int | None = None,
+    fc2_trellis_bits: int | None = None,
     trellis_tile_config: tuple[int, int, int, int] | None = None,
     intermediate_hadamard: bool | None = None,
     trellis_codebook: str | None = None,
     trellis_rate_granularity: str | None = None,
     trellis_pair_kinds: Iterable[str] | None = None,
     intermediate_hadamard_blocks: tuple[int, int] | None = None,
+    trellis_full_rotation: bool = False,
+    trellis_broadcast_suh: bool = False,
+    trellis_broadcast_svh: bool = False,
 ) -> MoEWeightPreparationPlan:
     """Choose the minimal representation set for the requested recipes.
 
@@ -882,23 +914,26 @@ def plan_moe_weight_preparation(
                 # after in-kernel decode; identity weight block scales).
                 # The w4a8 trellis kernels window K and I in 16s and run
                 # the 128-wide activation boundary per intermediate chunk.
-                if (
-                    trellis_codebook is not None
-                    and str(trellis_codebook).lower() != "lut_e4m3"
-                ):
+                if trellis_codebook is not None and str(
+                    trellis_codebook
+                ).lower() not in {"lut_e4m3", "mul1_e4m3"}:
                     raise ValueError(
-                        "W4A8-MX Trellis execution requires the lut_e4m3 codebook"
+                        "W4A8-MX Trellis execution requires lut_e4m3 or mul1_e4m3"
                     )
-                if (
-                    trellis_rate_granularity is not None
-                    and str(trellis_rate_granularity).lower() != "uniform"
+                normalized_granularity = (
+                    "uniform"
+                    if trellis_rate_granularity is None
+                    else str(trellis_rate_granularity).lower()
+                )
+                if normalized_granularity not in {"uniform", "per_layer"} and not (
+                    normalized_granularity == "per_expert_projection"
+                    and fc2_trellis_bits is not None
                 ):
-                    # The W4A8 kernels decode one compile-time rate for the
-                    # whole payload; the mixed-rate pair machinery is
-                    # W4A16-only.
+                    # The W4A8 kernels decode one compile-time rate per
+                    # projection; per-expert mixed-rate profiles require W4A16.
                     raise ValueError(
-                        "W4A8-MX trellis execution supports only "
-                        "uniform-rate profiles; mixed-rate profiles "
+                        "W4A8-MX trellis execution supports only uniform or "
+                        "projection-uniform rate profiles; mixed-rate profiles "
                         "require quant_mode='w4a16'"
                     )
                 if hidden_size % 128 != 0 or intermediate_size % 128 != 0:
@@ -1102,6 +1137,7 @@ def plan_moe_weight_preparation(
         scale_layouts=frozenset(scale_layouts),
         storage_policy=storage_policy,
         trellis_bits=trellis_bits,
+        fc2_trellis_bits=fc2_trellis_bits,
         trellis_tile_config=trellis_tile_config,
         intermediate_hadamard=intermediate_hadamard,
         trellis_codebook=trellis_codebook,
@@ -1112,6 +1148,9 @@ def plan_moe_weight_preparation(
             else frozenset(str(kind) for kind in trellis_pair_kinds)
         ),
         intermediate_hadamard_blocks=intermediate_hadamard_blocks,
+        trellis_full_rotation=trellis_full_rotation,
+        trellis_broadcast_suh=trellis_broadcast_suh,
+        trellis_broadcast_svh=trellis_broadcast_svh,
     )
 
 

@@ -182,7 +182,7 @@ class W4A16MixedTrellisKernel:
 
     # Persistent compile keys do not include launch source text. Change this
     # version whenever the compiled argument or tensor-layout contract changes.
-    ABI_VERSION = 13
+    ABI_VERSION = 14
 
     def __init__(
         self,
@@ -563,7 +563,7 @@ class W4A16MixedTrellisKernel:
                     tier0_fc2
                     * cutlass.Int64(self.intermediate_size // 16)
                     * cutlass.Int64(self.hidden_size // 16)
-                    * cutlass.Int64(8 * self.tier0.trellis_bits),
+                    * cutlass.Int64(8 * self.tier0.fc2_trellis_bits),
                 ),
                 stride=(1,),
             ),
@@ -587,7 +587,7 @@ class W4A16MixedTrellisKernel:
                     tier1_fc2
                     * cutlass.Int64(self.intermediate_size // 16)
                     * cutlass.Int64(self.hidden_size // 16)
-                    * cutlass.Int64(8 * self.tier1.trellis_bits),
+                    * cutlass.Int64(8 * self.tier1.fc2_trellis_bits),
                 ),
                 stride=(1,),
             ),

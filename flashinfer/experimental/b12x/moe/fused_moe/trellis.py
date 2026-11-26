@@ -23,6 +23,7 @@ from .source import TrellisExtent, TrellisSource
 from .trellis_layout import (
     TrellisStaging,
     append_intermediate_signs,
+    assemble_projection_uniform_slots,
     assemble_uniform_slots,
 )
 
@@ -296,7 +297,11 @@ def _local_rate_matrix(
 
 
 def _symmetric_bits(
-    config: TrellisConfig, rates: torch.Tensor, *, uniform_bits: int | None = None
+    config: TrellisConfig,
+    rates: torch.Tensor,
+    *,
+    uniform_bits: int | None = None,
+    fc2_uniform_bits: int | None = None,
 ) -> torch.Tensor:
     host = rates.detach().cpu().to(torch.int64)
     low = host & 0x0F
@@ -305,17 +310,39 @@ def _symmetric_bits(
         raise ValueError(
             "fused MoE trellis rates must encode symmetric K values (0xKK)"
         )
-    if uniform_bits is not None:
-        allowed = (uniform_bits,)
-    elif config.codebook is TrellisCodebook.MCG:
-        allowed = (3, 4, 5)
-    elif config.codebook is TrellisCodebook.LUT_E4M3:
-        allowed = (3,)
+    if config.codebook is TrellisCodebook.MCG:
+        codebook_allowed = (3, 4, 5)
+    elif config.codebook in (TrellisCodebook.LUT_E4M3, TrellisCodebook.MUL1_E4M3):
+        codebook_allowed = (2, 3, 4)
+    elif uniform_bits is not None:
+        codebook_allowed = (2, 3, 4, 5, 6)
     else:
         raise NotImplementedError(
             "lut_fp16 is represented by the v2 format but is not implemented "
             "by the config-only fused MoE planner"
         )
+    if uniform_bits is not None:
+        fc2_bits = uniform_bits if fc2_uniform_bits is None else fc2_uniform_bits
+        if uniform_bits not in codebook_allowed or fc2_bits not in codebook_allowed:
+            raise ValueError(
+                f"{config.codebook.value} fused MoE rates must use K{codebook_allowed}; "
+                f"requested fc1={uniform_bits}, fc2={fc2_bits}"
+            )
+        if fc2_bits != uniform_bits:
+            if (
+                low.ndim != 2
+                or int(low.shape[1]) != _PROJECTIONS
+                or bool(torch.any(low[:, :2] != uniform_bits))
+                or bool(torch.any(low[:, 2] != fc2_bits))
+            ):
+                raise ValueError(
+                    "projection-uniform trellis rates must match "
+                    f"(gate={uniform_bits}, up={uniform_bits}, down={fc2_bits})"
+                )
+            return low
+        allowed = (uniform_bits,)
+    else:
+        allowed = codebook_allowed
     if any(int(value) not in allowed for value in low.reshape(-1).tolist()):
         raise ValueError(
             f"{config.codebook.value} fused MoE rates must use K{allowed}; "
@@ -420,26 +447,49 @@ def _uniform_prepared(
     up_suh: torch.Tensor,
     intermediate: torch.Tensor,
     down_svh: torch.Tensor,
+    fc2_uniform_bits: int | None = None,
     extent: TrellisExtent | None = None,
     staging: TrellisStaging = TrellisStaging(),
     tile_config: tuple[int, int, int, int] = (64, 256, 64, 256),
     dummy_scale: torch.Tensor | None = None,
     workspace: torch.Tensor | None = None,
 ) -> PreparedW4A16MoeWeights:
-    unique = sorted(set(bits.reshape(-1).tolist()))
-    if len(unique) != 1:
-        raise ValueError("uniform trellis preparation requires one K value")
-    bit = int(unique[0])
     from b12x.moe._shared.kernels.w4a16.prepare import prepare_trellis256_moe_weights
 
-    w13, down = assemble_uniform_slots(
-        weights.codes,
-        num_experts=num_experts,
-        hidden_size=hidden_size,
-        bits=bit,
-        device=gate_suh.device,
-        staging=staging,
-    )
+    fc1_unique = sorted(set(bits[:, :2].reshape(-1).tolist()))
+    fc2_unique = sorted(set(bits[:, 2].reshape(-1).tolist()))
+    if len(fc1_unique) != 1 or len(fc2_unique) != 1:
+        raise ValueError(
+            "uniform/projection-uniform trellis preparation requires one FC1 K "
+            "and one FC2 K value"
+        )
+    bit = int(fc1_unique[0])
+    fc2_bit = int(fc2_unique[0])
+    if fc2_uniform_bits is not None and fc2_bit != int(fc2_uniform_bits):
+        raise ValueError(
+            f"observed FC2 K={fc2_bit} does not match fc2_uniform_bits={fc2_uniform_bits}"
+        )
+    if fc2_uniform_bits is None and bit != fc2_bit:
+        raise ValueError("uniform trellis preparation requires one K value")
+    if bit == fc2_bit:
+        w13, down = assemble_uniform_slots(
+            weights.codes,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            bits=bit,
+            device=gate_suh.device,
+            staging=staging,
+        )
+    else:
+        w13, down = assemble_projection_uniform_slots(
+            weights.codes,
+            num_experts=num_experts,
+            hidden_size=hidden_size,
+            fc1_bits=bit,
+            fc2_bits=fc2_bit,
+            device=gate_suh.device,
+            staging=staging,
+        )
     prepared = prepare_trellis256_moe_weights(
         w13=w13,
         w2=down,
@@ -452,6 +502,7 @@ def _uniform_prepared(
         params_dtype=params_dtype,
         w13_layout="trellis_t256_proj",
         trellis_bits=bit,
+        fc2_trellis_bits=fc2_bit,
         codebook=config.codebook.value,
         gate_suh=gate_suh,
         up_suh=up_suh,
@@ -754,7 +805,12 @@ def prepare_trellis_weights(
     rates = _local_rate_matrix(
         config, weights.rate, num_experts=num_experts, device=weights.rate.device
     )
-    bits = _symmetric_bits(config, rates, uniform_bits=source.uniform_bits)
+    bits = _symmetric_bits(
+        config,
+        rates,
+        uniform_bits=source.uniform_bits,
+        fc2_uniform_bits=source.fc2_uniform_bits,
+    )
     offsets = _bundle_offsets(bits, hidden_size)
     required_row_bytes = max(
         offset + _matrix_section_bytes(hidden_size, int(bits[expert, projection]))
@@ -823,6 +879,7 @@ def prepare_trellis_weights(
             up_suh=up_suh,
             intermediate=intermediate,
             down_svh=down_svh,
+            fc2_uniform_bits=source.fc2_uniform_bits,
             extent=source.extent,
             staging=staging,
             tile_config=tile_config or (64, 256, 64, 256),

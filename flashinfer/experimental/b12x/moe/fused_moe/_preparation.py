@@ -30,7 +30,7 @@ from ._impl import (
     tp_moe_required_nbytes,
 )
 from ._tuning import FC2_TUNING, ROUTE_TUNING, MoeDecodeConfig, MoeDecodeQuery, TUNING
-from .planning import _packed_recipe
+from .planning import _source_recipe
 from .weights import PreparedExperts
 from .execution import ExecutionCapacity, RoutingSpec
 
@@ -205,13 +205,13 @@ def _query(
     quant_mode = quant_modes[0] if len(quant_modes) == 1 else "multi"
     cutoff = experts.plan.activation.a16_max_tokens
     if activation_mode is not None:
-        quant_mode = _packed_recipe(experts.plan.source, activation_mode)
+        quant_mode = _source_recipe(experts.plan.source, activation_mode)
         quant_modes = (quant_mode,)
     elif cutoff:
         if tokens <= cutoff:
             quant_mode, quant_modes = "w4a16", ("w4a16",)
         else:
-            quant_mode = _packed_recipe(
+            quant_mode = _source_recipe(
                 experts.plan.source, experts.plan.activation.mode
             )
             quant_modes = (quant_mode,)
@@ -286,6 +286,7 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
         "w13_layout": plan.w13_layout,
         "w4a16_layout": (None if w4a16_layout is None else w4a16_layout.value),
         "trellis_bits": plan.trellis_bits,
+        "fc2_trellis_bits": plan.fc2_trellis_bits,
         "trellis_tile_config": plan.trellis_tile_config,
         "intermediate_hadamard": plan.intermediate_hadamard,
         "trellis_codebook": plan.trellis_codebook,
@@ -294,6 +295,9 @@ def _weight_payload(experts: PreparedExperts) -> dict[str, object]:
         if plan.trellis_pair_kinds is None
         else tuple(plan.trellis_pair_kinds),
         "intermediate_hadamard_blocks": plan.intermediate_hadamard_blocks,
+        "trellis_full_rotation": plan.trellis_full_rotation,
+        "trellis_broadcast_suh": plan.trellis_broadcast_suh,
+        "trellis_broadcast_svh": plan.trellis_broadcast_svh,
     }
 
 
@@ -1063,31 +1067,44 @@ def _program_carriers(
                 )
                 else (False,)
             )
+            phases = (
+                (1, 2)
+                if weight_layout == "trellis_t256"
+                and caps.weight_plan.trellis_full_rotation
+                else (0,)
+            )
             for dtype in (torch.int32, torch.int64):
                 for share_input in share_input_options:
-                    launch, _ = _impl._get_micro_kernel(
-                        plan.weight_E,
-                        plan.max_tokens_per_launch,
-                        plan.k,
-                        plan.n,
-                        plan.num_topk,
-                        topk_ids_dtype=dtype,
-                        fast_math=caps.w4a16_fast_math,
-                        share_input_across_experts=share_input,
-                        share_expert_scales=share_expert_scales,
-                        single_token=single_token,
-                        activation=plan.activation,
-                        device=plan.device,
-                        quant_mode=plan.quant_mode,
-                        swiglu_limit=plan.swiglu_limit,
-                        swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
-                        swiglu_alpha=plan.swiglu_alpha,
-                        swiglu_beta=plan.swiglu_beta,
-                        weight_layout=weight_layout,
-                        trellis_bits=caps.weight_plan.trellis_bits or 0,
-                        trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
-                    )
-                    launches.append(launch)
+                    for phase in phases:
+                        launch, _ = _impl._get_micro_kernel(
+                            plan.weight_E,
+                            plan.max_tokens_per_launch,
+                            plan.k,
+                            plan.n,
+                            plan.num_topk,
+                            topk_ids_dtype=dtype,
+                            fast_math=caps.w4a16_fast_math,
+                            share_input_across_experts=share_input,
+                            share_expert_scales=share_expert_scales,
+                            single_token=single_token,
+                            activation=plan.activation,
+                            device=plan.device,
+                            quant_mode=plan.quant_mode,
+                            swiglu_limit=plan.swiglu_limit,
+                            swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+                            swiglu_alpha=plan.swiglu_alpha,
+                            swiglu_beta=plan.swiglu_beta,
+                            compile_time_phase=phase,
+                            weight_layout=weight_layout,
+                            trellis_bits=caps.weight_plan.trellis_bits or 0,
+                            fc2_trellis_bits=caps.weight_plan.fc2_trellis_bits or 0,
+                            trellis_codebook=caps.weight_plan.trellis_codebook or "lut_e4m3",
+                            trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
+                            trellis_full_rotation=caps.weight_plan.trellis_full_rotation,
+                            trellis_broadcast_suh=caps.weight_plan.trellis_broadcast_suh,
+                            trellis_broadcast_svh=caps.weight_plan.trellis_broadcast_svh,
+                        )
+                        launches.append(launch)
     elif plan.implementation == "dynamic":
         exact_m = plan.routed_rows // plan.num_topk
         dynamic = _dynamic_program_arguments(plan, caps)

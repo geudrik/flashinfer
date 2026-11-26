@@ -926,6 +926,8 @@ def _materialize_tuning(query, device, choice):
     if config.backend == "micro" and not _policy_micro_supported(effective_query):
         raise ValueError("micro MoE does not support this concrete query")
     if config.backend == "dynamic":
+        if effective_query.source_format in {"b12x_trellis", "exl3"}:
+            raise ValueError("trellis MoE does not support the dynamic backend")
         if (
             effective_query.quant_mode in {"w6a8_mx", "w8a8_mx"}
             and config.dynamic_tile_m != 128
@@ -973,6 +975,8 @@ def _launch_parameter_space(query, device):
             "w4a16_block_size_m": (None, *blocks),
             "w4a16_pipeline_stages": (None, 2, 3, 4, 5),
         }
+    if query.source_format in {"b12x_trellis", "exl3"} and query.quant_mode == "w4a8_mx":
+        return {"max_active_clusters": (None,)}
     if _compact_w4a8_query(query):
         # FC1 and FC2 expose different task counts. Retain the full SM ladder
         # for both, plus half/three-quarter grids and the original uncapped path.

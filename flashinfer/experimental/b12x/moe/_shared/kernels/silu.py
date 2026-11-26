@@ -34,6 +34,14 @@ class MoEMicroKernelSilu(MoEMicroKernelBackend):
         swiglu_clamp_after_silu: bool = False,
         swiglu_alpha: float | None = None,
         swiglu_beta: float | None = None,
+        weight_layout: str = "modelopt",
+        trellis_bits: int | None = None,
+        fc2_trellis_bits: int | None = None,
+        trellis_codebook: str = "lut_e4m3",
+        trellis_intermediate_hadamard: bool = False,
+        trellis_full_rotation: bool = False,
+        trellis_broadcast_suh: bool = False,
+        trellis_broadcast_svh: bool = False,
     ):
         super().__init__(
             sf_vec_size,
@@ -53,6 +61,14 @@ class MoEMicroKernelSilu(MoEMicroKernelBackend):
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             swiglu_alpha=swiglu_alpha,
             swiglu_beta=swiglu_beta,
+            weight_layout=weight_layout,
+            trellis_bits=trellis_bits,
+            fc2_trellis_bits=fc2_trellis_bits,
+            trellis_codebook=trellis_codebook,
+            trellis_intermediate_hadamard=trellis_intermediate_hadamard,
+            trellis_full_rotation=trellis_full_rotation,
+            trellis_broadcast_suh=trellis_broadcast_suh,
+            trellis_broadcast_svh=trellis_broadcast_svh,
         )
 
     @classmethod

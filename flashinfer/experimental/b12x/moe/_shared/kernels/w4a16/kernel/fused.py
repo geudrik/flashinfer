@@ -91,6 +91,7 @@ class W4A16FusedMoeKernel:
         scale_format: str = "e4m3_k16",
         w13_layout: str = "w13",
         trellis_bits: int = 3,
+        fc2_trellis_bits: int | None = None,
         trellis_codebook: str = LUT_E4M3,
         fc1_trellis_pair_kind: str | None = None,
         fc2_trellis_pair_kind: str | None = None,
@@ -243,6 +244,9 @@ class W4A16FusedMoeKernel:
         self.swiglu_beta = float(swiglu_beta)
         self.weight_layout = weight_layout
         self.trellis_bits = int(trellis_bits)
+        self.fc2_trellis_bits = (
+            self.trellis_bits if fc2_trellis_bits is None else int(fc2_trellis_bits)
+        )
         self.trellis_codebook = str(trellis_codebook).lower()
         if self.weight_layout == "trellis_t256":
             if self.trellis_codebook not in _TRELLIS256_CODEBOOKS:
@@ -383,7 +387,7 @@ class W4A16FusedMoeKernel:
             single_token_route_fast_path=size_m == 1 and not self.direct_topk_routes,
             direct_topk_routes=self.direct_topk_routes,
             dual_a=self.dual_a,
-            route_major_a=self.full_rotation,
+            route_major_a=self.full_rotation and not self.broadcast_suh,
             schedule_whole_tiles=self.schedule_whole_tiles,
             dynamic_num_experts=self.dynamic_num_experts,
             pipeline_stages=fc1_pipeline_stages
@@ -425,7 +429,7 @@ class W4A16FusedMoeKernel:
             weight_layout=weight_layout,
             scale_format=scale_format,
             w13_layout=("packed" if weight_layout == "trellis_t256" else w13_layout),
-            trellis_bits=self.trellis_bits,
+            trellis_bits=self.fc2_trellis_bits,
             trellis_codebook=self.trellis_codebook,
             trellis_pair_kind=self.fc2_trellis_pair_kind,
             trellis_rate_axis=("k" if self.fc2_trellis_pair_kind is not None else None),
@@ -498,6 +502,7 @@ class W4A16FusedMoeKernel:
             and self.trellis_codebook == LUT_E4M3
             and self.intermediate_hadamard
             and self.trellis_bits == 2
+            and self.fc2_trellis_bits == 2
             and self.fc1_trellis_pair_kind is None
             and self.fc2_trellis_pair_kind is None
             and self.blocks_per_sm == 1
@@ -571,6 +576,7 @@ class W4A16FusedMoeKernel:
             self.swiglu_beta,
             self.weight_layout,
             self.trellis_bits,
+            self.fc2_trellis_bits,
             self.trellis_codebook,
             self.fc1_trellis_pair_kind,
             self.fc2_trellis_pair_kind,
@@ -847,7 +853,7 @@ class W4A16FusedMoeKernel:
             ),
         )
         a_rows = Int64(active_m)
-        if cutlass.const_expr(self.full_rotation):
+        if cutlass.const_expr(self.full_rotation and not self.broadcast_suh):
             a_rows = Int64(active_m) * Int64(self.top_k)
         a_bf16_flat = cute.make_tensor(
             a_bf16_ptr,
@@ -1683,14 +1689,66 @@ class W4A16FusedMoeKernel:
         warp_in_cta = tid >> Int32(5)
         warps_per_cta = Int32(self.cta_threads // 32)
         nblk = Int32(self.hidden_size // 128)
+        gwarp = cta * warps_per_cta + warp_in_cta
+        gw_stride = grid_x * warps_per_cta
+        elem = lane * Int32(4)
+        if cutlass.const_expr(self.broadcast_suh):
+            # Shared input rotations depend only on token and projection, not
+            # routed expert. Transform each active token row once; FC1 indexes
+            # a_gate/a_up in token-major order (route_major_a=False).
+            total_units = active_m * nblk
+            unit = gwarp
+            while unit < total_units:
+                token = unit // nblk
+                blk = unit - token * nblk
+                col0 = blk * Int32(128) + elem
+                x_base = token * Int32(self.hidden_size) + col0
+                x0 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(0)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x1 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(1)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x2 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(2)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x3 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(3)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                sg0 = suh_gate_flat[col0 + Int32(0)].to(cutlass.Float32)
+                sg1 = suh_gate_flat[col0 + Int32(1)].to(cutlass.Float32)
+                sg2 = suh_gate_flat[col0 + Int32(2)].to(cutlass.Float32)
+                sg3 = suh_gate_flat[col0 + Int32(3)].to(cutlass.Float32)
+                su0 = suh_up_flat[col0 + Int32(0)].to(cutlass.Float32)
+                su1 = suh_up_flat[col0 + Int32(1)].to(cutlass.Float32)
+                su2 = suh_up_flat[col0 + Int32(2)].to(cutlass.Float32)
+                su3 = suh_up_flat[col0 + Int32(3)].to(cutlass.Float32)
+
+                g0 = cutlass.Float16(x0 * sg0).to(cutlass.Float32)
+                g1 = cutlass.Float16(x1 * sg1).to(cutlass.Float32)
+                g2 = cutlass.Float16(x2 * sg2).to(cutlass.Float32)
+                g3 = cutlass.Float16(x3 * sg3).to(cutlass.Float32)
+                u0 = cutlass.Float16(x0 * su0).to(cutlass.Float32)
+                u1 = cutlass.Float16(x1 * su1).to(cutlass.Float32)
+                u2 = cutlass.Float16(x2 * su2).to(cutlass.Float32)
+                u3 = cutlass.Float16(x3 * su3).to(cutlass.Float32)
+                gh0, gh1, gh2, gh3 = self._had128_quad(g0, g1, g2, g3, lane)
+                uh0, uh1, uh2, uh3 = self._had128_quad(u0, u1, u2, u3, lane)
+                a_gate_flat[x_base + Int32(0)] = cutlass.Float16(gh0)
+                a_gate_flat[x_base + Int32(1)] = cutlass.Float16(gh1)
+                a_gate_flat[x_base + Int32(2)] = cutlass.Float16(gh2)
+                a_gate_flat[x_base + Int32(3)] = cutlass.Float16(gh3)
+                a_up_flat[x_base + Int32(0)] = cutlass.Float16(uh0)
+                a_up_flat[x_base + Int32(1)] = cutlass.Float16(uh1)
+                a_up_flat[x_base + Int32(2)] = cutlass.Float16(uh2)
+                a_up_flat[x_base + Int32(3)] = cutlass.Float16(uh3)
+                unit += gw_stride
+            return
         live_routes = active_m * Int32(self.top_k)
         route_count = packed_route_count[Int32(0)].to(Int32)
         if cutlass.const_expr(self.direct_topk_routes):
             route_count = live_routes
-        gwarp = cta * warps_per_cta + warp_in_cta
-        gw_stride = grid_x * warps_per_cta
         total_units = route_count * nblk
-        elem = lane * Int32(4)
         unit = gwarp
         while unit < total_units:
             route_pos = unit // nblk
@@ -1784,14 +1842,106 @@ class W4A16FusedMoeKernel:
         warp_in_cta = tid >> Int32(5)
         warps_per_cta = Int32(self.cta_threads // 32)
         nblk = Int32(self.hidden_size // 512)
+        gwarp = cta * warps_per_cta + warp_in_cta
+        gw_stride = grid_x * warps_per_cta
+        elem = lane * Int32(4)
+        if cutlass.const_expr(self.broadcast_suh):
+            total_units = active_m * nblk
+            unit = gwarp
+            while unit < total_units:
+                token = unit // nblk
+                blk = unit - token * nblk
+                col0 = blk * Int32(512) + elem
+                x_base = token * Int32(self.hidden_size) + col0
+
+                x00 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(0)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x01 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(1)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x02 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(2)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x03 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(3)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x10 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(128)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x11 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(129)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x12 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(130)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x13 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(131)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x20 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(256)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x21 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(257)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x22 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(258)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x23 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(259)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x30 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(384)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x31 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(385)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x32 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(386)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+                x33 = cutlass.Float16(
+                    x_input_flat[x_base + Int32(387)].to(cutlass.Float32)
+                ).to(cutlass.Float32)
+
+                h00, h01, h02, h03 = self._had128_quad(x00, x01, x02, x03, lane)
+                h10, h11, h12, h13 = self._had128_quad(x10, x11, x12, x13, lane)
+                h20, h21, h22, h23 = self._had128_quad(x20, x21, x22, x23, lane)
+                h30, h31, h32, h33 = self._had128_quad(x30, x31, x32, x33, lane)
+                c00, c10, c20, c30 = self._had4_normalized(h00, h10, h20, h30)
+                c01, c11, c21, c31 = self._had4_normalized(h01, h11, h21, h31)
+                c02, c12, c22, c32 = self._had4_normalized(h02, h12, h22, h32)
+                c03, c13, c23, c33 = self._had4_normalized(h03, h13, h23, h33)
+
+                for group in cutlass.range_constexpr(4):
+                    offset = Int32(group * 128)
+                    if cutlass.const_expr(group == 0):
+                        c0, c1, c2, c3 = c00, c01, c02, c03
+                    elif cutlass.const_expr(group == 1):
+                        c0, c1, c2, c3 = c10, c11, c12, c13
+                    elif cutlass.const_expr(group == 2):
+                        c0, c1, c2, c3 = c20, c21, c22, c23
+                    else:
+                        c0, c1, c2, c3 = c30, c31, c32, c33
+                    s0 = suh_flat[col0 + offset + Int32(0)].to(cutlass.Float32)
+                    s1 = suh_flat[col0 + offset + Int32(1)].to(cutlass.Float32)
+                    s2 = suh_flat[col0 + offset + Int32(2)].to(cutlass.Float32)
+                    s3 = suh_flat[col0 + offset + Int32(3)].to(cutlass.Float32)
+                    c0 = cutlass.Float16(c0 * s0).to(cutlass.Float32)
+                    c1 = cutlass.Float16(c1 * s1).to(cutlass.Float32)
+                    c2 = cutlass.Float16(c2 * s2).to(cutlass.Float32)
+                    c3 = cutlass.Float16(c3 * s3).to(cutlass.Float32)
+                    o0, o1, o2, o3 = self._had128_quad(c0, c1, c2, c3, lane)
+                    a_shared_flat[x_base + offset + Int32(0)] = cutlass.Float16(o0)
+                    a_shared_flat[x_base + offset + Int32(1)] = cutlass.Float16(o1)
+                    a_shared_flat[x_base + offset + Int32(2)] = cutlass.Float16(o2)
+                    a_shared_flat[x_base + offset + Int32(3)] = cutlass.Float16(o3)
+                unit += gw_stride
+            return
         live_routes = active_m * Int32(self.top_k)
         route_count = packed_route_count[Int32(0)].to(Int32)
         if cutlass.const_expr(self.direct_topk_routes):
             route_count = live_routes
-        gwarp = cta * warps_per_cta + warp_in_cta
-        gw_stride = grid_x * warps_per_cta
         total_units = route_count * nblk
-        elem = lane * Int32(4)
         unit = gwarp
         while unit < total_units:
             route_pos = unit // nblk

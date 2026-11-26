@@ -19,18 +19,23 @@ from __future__ import annotations
 
 MCG = "mcg"
 LUT_E4M3 = "lut_e4m3"
+MUL1_E4M3 = "mul1_e4m3"
 LUT_FP16 = "lut_fp16"
 
-CODEBOOKS: tuple[str, ...] = (MCG, LUT_E4M3, LUT_FP16)
+CODEBOOKS: tuple[str, ...] = (MCG, LUT_E4M3, MUL1_E4M3, LUT_FP16)
 
 MCG_MULTIPLIER = 0xCBAC1FED
-CODEBOOK_SENTINELS: dict[int, str] = {MCG_MULTIPLIER: MCG}
+MUL1_MULTIPLIER = 0x83DCD12D
+CODEBOOK_SENTINELS: dict[int, str] = {
+    MCG_MULTIPLIER: MCG,
+    MUL1_MULTIPLIER: MUL1_E4M3,
+}
 
 
 def normalize_codebook(codebook: str | int) -> str:
     """Return the canonical codebook id for ``codebook``.
 
-    Integers are checkpoint sentinels (the MCG multiplier); strings are
+    Integers are checkpoint sentinels (MCG or MUL1 multipliers); strings are
     matched case-insensitively against the canonical ids.
     """
 
@@ -39,26 +44,29 @@ def normalize_codebook(codebook: str | int) -> str:
         if normalized is None:
             raise ValueError(
                 "unsupported trellis codebook sentinel "
-                f"{int(codebook) & 0xFFFFFFFF:#010x}; expected MCG 0xcbac1fed"
+                f"{int(codebook) & 0xFFFFFFFF:#010x}; expected MCG 0xcbac1fed "
+                "or MUL1 0x83dcd12d"
             )
         return normalized
     text = str(codebook).strip().lower()
+    if text == "mul1":
+        return MUL1_E4M3
     if text in CODEBOOKS:
         return text
     raise ValueError(
         f"unsupported trellis codebook {codebook!r}; expected "
-        "'mcg', 'lut_e4m3', or 'lut_fp16'"
+        "'mcg', 'lut_e4m3', 'mul1_e4m3', or 'lut_fp16'"
     )
 
 
 def validate_codebook_bits(codebook: str, bits: int) -> None:
     """Reject (codebook, bitrate) pairs the decoders do not define.
 
-    MCG decodes any supported tile bitrate; the lookup-table codebooks are
-    defined only on their construction ranges.
+    MCG decodes any supported tile bitrate; the lookup-table and MUL1-E4M3
+    codebooks are defined only on their construction ranges.
     """
 
-    if codebook == LUT_E4M3 and bits not in (2, 3, 4):
-        raise ValueError("lut_e4m3 is defined only for K2/K3/K4")
+    if codebook in (LUT_E4M3, MUL1_E4M3) and bits not in (2, 3, 4):
+        raise ValueError(f"{codebook} is defined only for K2/K3/K4")
     if codebook == LUT_FP16 and bits not in (5, 6):
         raise ValueError("lut_fp16 is defined only for uniform K5/K6")

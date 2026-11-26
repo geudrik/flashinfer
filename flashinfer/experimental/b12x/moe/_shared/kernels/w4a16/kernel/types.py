@@ -52,6 +52,7 @@ class W4A16TopKSumCompileResult:
     use_expert_map: bool = False
     broadcast_svh: bool = False
     apply_topk_weights: bool = False
+    output_dtype: str | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,7 @@ class W4A16FusedMoeCompileResult:
     broadcast_suh: bool = False
     small_m_direct_launches: tuple[_W4A16SmallMDirectLaunch, ...] = ()
     trellis_direct_lut: bool = False
+    fc2_trellis_bits: int | None = None
 
 
 @dataclass(frozen=True)

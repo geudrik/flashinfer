@@ -8,6 +8,7 @@ from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
 from b12x._lib.compiler import KernelCompileSpec
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
+from b12x.moe._shared.trellis_codebooks import MUL1_E4M3
 from cutlass.base_dsl.compiler import OptLevel
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import compile as b12x_compile
@@ -83,6 +84,7 @@ def compile_w4a16_fused_moe(
     scale_format: str = "e4m3_k16",
     w13_layout: str = "w13",
     trellis_bits: int = 3,
+    fc2_trellis_bits: int | None = None,
     trellis_codebook: str = LUT_E4M3,
     fc1_trellis_pair_kind: str | None = None,
     fc2_trellis_pair_kind: str | None = None,
@@ -128,16 +130,27 @@ def compile_w4a16_fused_moe(
     if weight_layout not in _WEIGHT_LAYOUTS:
         raise ValueError(f"unsupported W4A16 weight_layout {weight_layout!r}")
     trellis_bits = int(trellis_bits)
+    resolved_fc2_bits = (
+        trellis_bits if fc2_trellis_bits is None else int(fc2_trellis_bits)
+    )
     if weight_layout == "trellis_t256":
         if trellis_bits not in _TRELLIS256_BITS:
             raise ValueError(
                 f"trellis_t256 bits must be one of {_TRELLIS256_BITS}, got {trellis_bits}"
             )
-    elif trellis_bits != 3:
+        if resolved_fc2_bits not in _TRELLIS256_BITS:
+            raise ValueError(
+                "trellis_t256 fc2_trellis_bits must be one of "
+                f"{_TRELLIS256_BITS}, got {resolved_fc2_bits}"
+            )
+    elif trellis_bits != 3 or resolved_fc2_bits != 3:
         raise ValueError("trellis_bits is only valid for trellis_t256 weights")
     # Existing 3-bpw scheduling was conservatively planned as 4 bpw. Keep that
     # grid contract stable for D6; widen only the 5/6-bpw specializations.
-    weight_bits = max(4, trellis_bits) if weight_layout == "trellis_t256" else 4
+    fc1_weight_bits = max(4, trellis_bits) if weight_layout == "trellis_t256" else 4
+    fc2_weight_bits = (
+        max(4, resolved_fc2_bits) if weight_layout == "trellis_t256" else 4
+    )
     # GATE 5: the PRODUCTION 256-weight-tile fused-megakernel B-staging is now
     # wired (per-warp native [K/16,N/16,8*bits u32] tile staging + the per-lane
     # bitrate-specialized read) and ADMITTED at 3 bpw against a full-GEMM
@@ -201,7 +214,9 @@ def compile_w4a16_fused_moe(
     # routing for the whole {1,2,4,8} range, so it lifts the default decode cap.
     direct_topk_m_cap = (
         _W4A16_SMALL_M_DIRECT_MAX_M
-        if tc_decode_fused_sum or use_expert_map
+        if tc_decode_fused_sum
+        or use_expert_map
+        or (full_rotation and weight_layout == "trellis_t256")
         else _MAX_DIRECT_TOPK_ROUTE_M
     )
     direct_weight_layout_ok = weight_layout in {
@@ -237,7 +252,7 @@ def compile_w4a16_fused_moe(
         max_shared_mem=max_shared_mem,
         scale_format=scale_format,
         weight_layout=weight_layout,
-        weight_bits=weight_bits,
+        weight_bits=fc1_weight_bits,
         allow_logical_tail=allow_native_logical_tail,
         small_m_occupancy=small_m_occupancy,
     )
@@ -251,7 +266,7 @@ def compile_w4a16_fused_moe(
         max_shared_mem=max_shared_mem,
         scale_format=scale_format,
         weight_layout=weight_layout,
-        weight_bits=weight_bits,
+        weight_bits=fc2_weight_bits,
         allow_logical_tail=allow_native_logical_tail,
         small_m_occupancy=small_m_occupancy,
     )
@@ -268,7 +283,7 @@ def compile_w4a16_fused_moe(
             required_cta_threads=common_cta_threads,
             scale_format=scale_format,
             weight_layout=weight_layout,
-            weight_bits=weight_bits,
+            weight_bits=fc1_weight_bits,
             allow_logical_tail=allow_native_logical_tail,
             small_m_occupancy=small_m_occupancy,
         )
@@ -283,7 +298,7 @@ def compile_w4a16_fused_moe(
             required_cta_threads=common_cta_threads,
             scale_format=scale_format,
             weight_layout=weight_layout,
-            weight_bits=weight_bits,
+            weight_bits=fc2_weight_bits,
             allow_logical_tail=allow_native_logical_tail,
             small_m_occupancy=small_m_occupancy,
         )
@@ -335,7 +350,7 @@ def compile_w4a16_fused_moe(
             max_shared_mem=int(max_shared_mem) - 512,
             scale_format=scale_format,
             weight_layout=weight_layout,
-            weight_bits=weight_bits,
+            weight_bits=fc1_weight_bits,
             small_m_occupancy=small_m_occupancy,
         ):
             fc1_tile_n = 256
@@ -371,7 +386,7 @@ def compile_w4a16_fused_moe(
             max_shared_mem=int(max_shared_mem) - 512,
             scale_format=scale_format,
             weight_layout=weight_layout,
-            weight_bits=weight_bits,
+            weight_bits=fc2_weight_bits,
             small_m_occupancy=small_m_occupancy,
         ):
             fc2_tile_n = 256
@@ -422,7 +437,7 @@ def compile_w4a16_fused_moe(
             max_shared_mem=int(max_shared_mem) - 512,
             scale_format=scale_format,
             weight_layout=weight_layout,
-            weight_bits=weight_bits,
+            weight_bits=fc2_weight_bits,
             allow_qualified_fc2_tile=True,
             small_m_occupancy=small_m_occupancy,
         ):
@@ -444,9 +459,16 @@ def compile_w4a16_fused_moe(
                 "force_tile_config FC1/FC2 thread counts must match, got "
                 f"{fc1_cta_threads} vs {fc2_cta_threads}"
             )
-        for name, forced_pn, forced_pk, forced_tn, forced_tk in (
-            ("fc1", fc1_cols, hidden_size, fc1_tile_n, fc1_tile_k),
-            ("fc2", hidden_size, intermediate_size, fc2_tile_n, fc2_tile_k),
+        for name, forced_pn, forced_pk, forced_tn, forced_tk, forced_wb in (
+            ("fc1", fc1_cols, hidden_size, fc1_tile_n, fc1_tile_k, fc1_weight_bits),
+            (
+                "fc2",
+                hidden_size,
+                intermediate_size,
+                fc2_tile_n,
+                fc2_tile_k,
+                fc2_weight_bits,
+            ),
         ):
             if not _candidate_tile_fits(
                 problem_n=forced_pn,
@@ -458,7 +480,7 @@ def compile_w4a16_fused_moe(
                 max_shared_mem=int(max_shared_mem) - 512,
                 scale_format=scale_format,
                 weight_layout=weight_layout,
-                weight_bits=weight_bits,
+                weight_bits=forced_wb,
                 allow_logical_tail=allow_native_logical_tail,
                 allow_qualified_fc2_tile=name == "fc2",
                 allow_k32_tile=name == "fc2",
@@ -501,6 +523,7 @@ def compile_w4a16_fused_moe(
         scale_format=scale_format,
         w13_layout=w13_layout,
         trellis_bits=trellis_bits,
+        fc2_trellis_bits=resolved_fc2_bits,
         trellis_codebook=trellis_codebook,
         fc1_trellis_pair_kind=fc1_trellis_pair_kind,
         fc2_trellis_pair_kind=fc2_trellis_pair_kind,
@@ -755,7 +778,7 @@ def compile_w4a16_fused_moe(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.fused_moe",
-            9,
+            10,
             compile_key,
         ),
         dsl_compile_options=OptLevel(2),
@@ -806,6 +829,7 @@ def compile_w4a16_fused_moe(
         broadcast_suh=bool(broadcast_suh),
         small_m_direct_launches=tuple(small_m_direct_launches),
         trellis_direct_lut=kernel.trellis_direct_lut,
+        fc2_trellis_bits=kernel.fc2_trellis_bits,
     )
     attach_programs(
         result, compiled, *(launch.compiled for launch in small_m_direct_launches)
@@ -871,6 +895,7 @@ def _w4a16_fused_moe_launch_flat(
     intermediate_rotation: bool = False,
     a_input_up: torch.Tensor | None = None,
     trellis_bits: int = 3,
+    fc2_trellis_bits: int | None = None,
     trellis_codebook: str = LUT_E4M3,
     fc1_trellis_pair_kind: str | None = None,
     fc2_trellis_pair_kind: str | None = None,
@@ -968,6 +993,7 @@ def _w4a16_fused_moe_launch_flat(
         scale_format=scale_format,
         w13_layout=w13_layout,
         trellis_bits=trellis_bits,
+        fc2_trellis_bits=fc2_trellis_bits,
         trellis_codebook=trellis_codebook,
         fc1_trellis_pair_kind=fc1_trellis_pair_kind,
         fc2_trellis_pair_kind=fc2_trellis_pair_kind,
@@ -999,7 +1025,10 @@ def _w4a16_fused_moe_launch_flat(
         )
         fc1_trellis_lut_addr = iq2_lut.data_ptr()
         fc2_trellis_lut_addr = iq2_lut.data_ptr()
-    elif weight_layout == "trellis_t256" and trellis_codebook != "mcg":
+    elif weight_layout == "trellis_t256" and trellis_codebook not in (
+        "mcg",
+        MUL1_E4M3,
+    ):
         trellis_rank_lut = _trellis256_execution_lut(
             a_input.device, trellis_codebook, direct_lut=fused.trellis_direct_lut
         )

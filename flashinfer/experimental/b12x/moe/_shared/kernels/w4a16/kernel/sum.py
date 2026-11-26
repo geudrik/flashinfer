@@ -35,6 +35,7 @@ class W4A16TopKSumKernel:
         broadcast_svh: bool = False,
         float32_output: bool = False,
         apply_topk_weights: bool = False,
+        output_dtype: str | None = None,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -57,7 +58,16 @@ class W4A16TopKSumKernel:
         # svh_table holds a single row shared by every expert; index it with a
         # zero expert stride.
         self.broadcast_svh = bool(broadcast_svh)
-        self.float32_output = bool(float32_output)
+        if output_dtype is None:
+            resolved_output_dtype = (
+                "fp32" if (full_rotation or float32_output) else element_dtype
+            )
+        else:
+            resolved_output_dtype = str(output_dtype).lower()
+        if resolved_output_dtype not in {"fp32", "bf16", "fp16"}:
+            raise ValueError(f"unsupported top-k sum output_dtype {output_dtype!r}")
+        self.output_dtype = resolved_output_dtype
+        self.float32_output = resolved_output_dtype == "fp32"
         if self.use_expert_map:
             if self.route_num_experts <= 0:
                 raise ValueError("expert-map top-k sum requires route_num_experts > 0")
@@ -112,9 +122,9 @@ class W4A16TopKSumKernel:
 
     @cute.jit
     def _cast_elem(self, x: cutlass.Float32):
-        if cutlass.const_expr(self.float32_output):
+        if cutlass.const_expr(self.output_dtype == "fp32"):
             return x
-        if cutlass.const_expr(self.is_fp16):
+        if cutlass.const_expr(self.output_dtype == "fp16"):
             return cutlass.Float16(x)
         return cutlass.BFloat16(x)
 
@@ -166,22 +176,26 @@ class W4A16TopKSumKernel:
         if cutlass.const_expr(self.full_rotation):
             if cutlass.const_expr(self.intermediate_hadamard):
                 total = active_m * Int32(self.hidden_size // 512)
+                grid = (total, 1, 1)
+            elif cutlass.const_expr(self.broadcast_svh):
+                total = active_m * Int32(self.hidden_size // 128)
+                grid = (_covering_count(total, 2), 1, 1)
             else:
                 total = active_m * Int32(self.hidden_size // 128)
-            # One CTA owns one H128 output slab.  The full-rotation kernel
-            # parallelizes the top-k routes across its eight warps, then has
-            # warp zero accumulate the staged route values in router order.
-            # The previous launch assigned one slab to one warp; K3 decode
-            # consequently launched only 28 active warps and serialized all
-            # 16 routes in each of them.
-            grid = (total, 1, 1)
+                grid = (total, 1, 1)
         elif cutlass.const_expr(self.vec8_fast_path):
             grid = (active_m, self.vec8_tiles_h, 1)
         else:
             total = active_m * Int32(self.hidden_size)
             grid = (_covering_count(total, self.cta_threads), 1, 1)
         launch_threads = (
-            self.vec8_threads if self.vec8_fast_path else self.cta_threads
+            64
+            if (
+                self.full_rotation
+                and self.broadcast_svh
+                and not self.intermediate_hadamard
+            )
+            else self.vec8_threads if self.vec8_fast_path else self.cta_threads
         )
         self.kernel(
             fc2_flat,
@@ -296,10 +310,10 @@ class W4A16TopKSumKernel:
                             reduced[off + Int32(384)],
                         )
                         out_base = token * Int32(self.hidden_size) + block_col + off
-                        output_flat[out_base + Int32(0)] = o0
-                        output_flat[out_base + Int32(128)] = o1
-                        output_flat[out_base + Int32(256)] = o2
-                        output_flat[out_base + Int32(384)] = o3
+                        output_flat[out_base + Int32(0)] = self._cast_elem(o0)
+                        output_flat[out_base + Int32(128)] = self._cast_elem(o1)
+                        output_flat[out_base + Int32(256)] = self._cast_elem(o2)
+                        output_flat[out_base + Int32(384)] = self._cast_elem(o3)
             return
         if cutlass.const_expr(self.intermediate_hadamard):
             tid = Int32(tidx)
@@ -419,10 +433,58 @@ class W4A16TopKSumKernel:
                             route_values[off + Int32(384)],
                         )
                         out_base = token * Int32(self.hidden_size) + block_col + off
-                        output_flat[out_base + Int32(0)] = o0
-                        output_flat[out_base + Int32(128)] = o1
-                        output_flat[out_base + Int32(256)] = o2
-                        output_flat[out_base + Int32(384)] = o3
+                        output_flat[out_base + Int32(0)] = self._cast_elem(o0)
+                        output_flat[out_base + Int32(128)] = self._cast_elem(o1)
+                        output_flat[out_base + Int32(256)] = self._cast_elem(o2)
+                        output_flat[out_base + Int32(384)] = self._cast_elem(o3)
+            return
+        if cutlass.const_expr(self.full_rotation and self.broadcast_svh):
+            # Shared output scale across all experts: by linearity of H128,
+            #   sum_r w_r * (H128(v_r) * svh) = H128(sum_r w_r * v_r) * svh.
+            # Two warps per CTA each reduce one 128-column slab across all
+            # top-k routes in registers (zero shared memory, zero barriers)
+            # and apply a single H128 transform per output slab.
+            tid = Int32(tidx)
+            lane = tid & Int32(31)
+            warp = tid >> Int32(5)
+            unit = Int32(bidx) * Int32(2) + warp
+            nblk = Int32(self.hidden_size // 128)
+            total_units = active_m * nblk
+            if unit < total_units:
+                token = unit // nblk
+                blk = unit - token * nblk
+                col0 = blk * Int32(128) + lane * Int32(4)
+                acc0 = cutlass.Float32(0.0)
+                acc1 = cutlass.Float32(0.0)
+                acc2 = cutlass.Float32(0.0)
+                acc3 = cutlass.Float32(0.0)
+                for route in cutlass.range_constexpr(self.topk):
+                    row = token * Int32(self.topk) + Int32(route)
+                    raw_expert = route_expert_ids_flat[row].to(Int32)
+                    expert = raw_expert
+                    if cutlass.const_expr(self.use_expert_map):
+                        expert = Int32(-1)
+                        if raw_expert >= Int32(0) and raw_expert < Int32(
+                            route_num_experts
+                        ):
+                            expert = expert_map_flat[raw_expert].to(Int32)
+                    if expert >= Int32(0) and expert < Int32(weight_num_experts):
+                        weight = topk_weights_flat[row].to(cutlass.Float32)
+                        base = row * Int32(self.hidden_size) + col0
+                        acc0 += fc2_flat[base + Int32(0)].to(cutlass.Float32) * weight
+                        acc1 += fc2_flat[base + Int32(1)].to(cutlass.Float32) * weight
+                        acc2 += fc2_flat[base + Int32(2)].to(cutlass.Float32) * weight
+                        acc3 += fc2_flat[base + Int32(3)].to(cutlass.Float32) * weight
+                h0, h1, h2, h3 = self._had128_quad(acc0, acc1, acc2, acc3, lane)
+                h0 *= svh_flat[col0 + Int32(0)].to(cutlass.Float32)
+                h1 *= svh_flat[col0 + Int32(1)].to(cutlass.Float32)
+                h2 *= svh_flat[col0 + Int32(2)].to(cutlass.Float32)
+                h3 *= svh_flat[col0 + Int32(3)].to(cutlass.Float32)
+                out_base = token * Int32(self.hidden_size) + col0
+                output_flat[out_base + Int32(0)] = self._cast_elem(h0)
+                output_flat[out_base + Int32(1)] = self._cast_elem(h1)
+                output_flat[out_base + Int32(2)] = self._cast_elem(h2)
+                output_flat[out_base + Int32(3)] = self._cast_elem(h3)
             return
         if cutlass.const_expr(self.full_rotation):
             tid = Int32(tidx)
@@ -513,10 +575,10 @@ class W4A16TopKSumKernel:
                         acc2 += route_values[value_base + Int32(2)] * weight
                         acc3 += route_values[value_base + Int32(3)] * weight
                     out_base = token * Int32(self.hidden_size) + col0
-                    output_flat[out_base + Int32(0)] = acc0
-                    output_flat[out_base + Int32(1)] = acc1
-                    output_flat[out_base + Int32(2)] = acc2
-                    output_flat[out_base + Int32(3)] = acc3
+                    output_flat[out_base + Int32(0)] = self._cast_elem(acc0)
+                    output_flat[out_base + Int32(1)] = self._cast_elem(acc1)
+                    output_flat[out_base + Int32(2)] = self._cast_elem(acc2)
+                    output_flat[out_base + Int32(3)] = self._cast_elem(acc3)
             return
         if cutlass.const_expr(self.vec8_fast_path):
             # One CTA per token: compact valid local-expert routes once into shared memory

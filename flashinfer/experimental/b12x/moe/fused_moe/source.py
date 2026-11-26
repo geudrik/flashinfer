@@ -78,18 +78,24 @@ class TrellisExtent:
 class TrellisSource:
     """Container-independent trellis encoding and optional global coordinates.
 
-    ``uniform_bits`` declares the scalar rate before weights are transferred;
-    preparation verifies it against the rate tensor. Omitting it retains the
-    native config's K3 LUT or K3/K4/K5 projection-tiered MCG contract.
+    ``uniform_bits`` declares the scalar FC1 rate before weights are
+    transferred; optional ``fc2_uniform_bits`` declares an independent uniform
+    FC2 (down-projection) rate when a layer splits width between gate/up and
+    down (such as ``exlr8`` K2/K3/K4 width profiles). Preparation verifies the
+    declared rates against the rate tensor. Omitting ``uniform_bits`` retains
+    the native config's K3 LUT or K3/K4/K5 projection-tiered MCG contract.
     """
 
     config: TrellisConfig
     uniform_bits: int | None = None
+    fc2_uniform_bits: int | None = None
     extent: TrellisExtent | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.config, TrellisConfig):
             raise TypeError("TrellisSource.config must be a TrellisConfig")
+        if self.fc2_uniform_bits is not None and self.uniform_bits is None:
+            raise ValueError("fc2_uniform_bits requires uniform_bits")
         if self.uniform_bits is not None:
             if type(self.uniform_bits) is not int or self.uniform_bits not in (
                 2,
@@ -99,13 +105,59 @@ class TrellisSource:
                 6,
             ):
                 raise ValueError("uniform_bits must be one of 2, 3, 4, 5, 6")
-            if self.config.rate.granularity is not RateGranularity.UNIFORM:
-                raise ValueError("uniform_bits requires uniform rate granularity")
+            fc2_bits = (
+                self.uniform_bits
+                if self.fc2_uniform_bits is None
+                else self.fc2_uniform_bits
+            )
+            if type(fc2_bits) is not int or fc2_bits not in (2, 3, 4, 5, 6):
+                raise ValueError("fc2_uniform_bits must be one of 2, 3, 4, 5, 6")
+            if fc2_bits == self.uniform_bits:
+                if self.config.rate.granularity not in (
+                    RateGranularity.UNIFORM,
+                    RateGranularity.PER_EXPERT_PROJECTION,
+                ):
+                    raise ValueError(
+                        "uniform_bits requires uniform or per_expert_projection "
+                        "rate granularity"
+                    )
+                if (
+                    self.fc2_uniform_bits is None
+                    and self.config.rate.granularity is not RateGranularity.UNIFORM
+                ):
+                    raise ValueError("uniform_bits requires uniform rate granularity")
+            else:
+                if (
+                    self.config.rate.granularity
+                    is not RateGranularity.PER_EXPERT_PROJECTION
+                ):
+                    raise ValueError(
+                        "distinct fc2_uniform_bits requires per_expert_projection "
+                        "rate granularity"
+                    )
+                if self.config.transform.expert.kind != "none":
+                    raise ValueError(
+                        "distinct fc2_uniform_bits is incompatible with an "
+                        "intermediate expert transform"
+                    )
             validate_codebook_bits(self.config.codebook.value, self.uniform_bits)
-            if self.config.codebook.value == "mcg" and self.uniform_bits < 3:
+            validate_codebook_bits(self.config.codebook.value, fc2_bits)
+            if self.config.codebook.value == "mcg" and (
+                self.uniform_bits < 3 or fc2_bits < 3
+            ):
                 raise ValueError("MCG trellis execution requires at least K3")
         if self.extent is not None and not isinstance(self.extent, TrellisExtent):
             raise TypeError("TrellisSource.extent must be a TrellisExtent or None")
+
+    @property
+    def effective_fc2_bits(self) -> int | None:
+        if self.uniform_bits is None:
+            return None
+        return (
+            self.uniform_bits
+            if self.fc2_uniform_bits is None
+            else self.fc2_uniform_bits
+        )
 
 
 WeightSource: TypeAlias = PackedSource | TrellisConfig | TrellisSource

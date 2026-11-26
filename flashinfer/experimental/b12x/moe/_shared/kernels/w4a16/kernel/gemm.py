@@ -7,6 +7,7 @@ from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
 from b12x.moe._shared.trellis_codebooks import LUT_FP16
+from b12x.moe._shared.trellis_codebooks import MUL1_E4M3
 from cutlass.cutlass_dsl import Uint32
 from b12x.moe._shared.kernels.trellis_ring import (
     trellis256_lane_geom_bits as _trellis_ring_lane_geom_bits,
@@ -53,6 +54,7 @@ from b12x._lib.intrinsics.trellis import packed_decode_lut_e4m3_direct_to_e4m3x8
 from b12x._lib.intrinsics.trellis import packed_decode_lut_e4m3_to_e4m3x8
 from b12x._lib.intrinsics.trellis import packed_decode_lut_fp16_to_bfloat2x4
 from b12x._lib.intrinsics.trellis import packed_decode_lut_fp16_to_half2x4
+from b12x._lib.intrinsics.trellis import packed_decode_trellis_mul1_e4m3_to_e4m3x8
 from b12x._lib.intrinsics.packed import packed_dequant_e2m1x4_to_bfloat2x2
 from b12x._lib.intrinsics.packed import packed_dequant_e2m1x4_to_half2x2
 from b12x._lib.intrinsics.packed import packed_dequant_e4m3x4_to_bfloat2x2
@@ -3560,6 +3562,18 @@ class W4A16GemmKernel:
                 o0, o1, o2, o3 = packed_decode_lut_fp16_to_bfloat2x4(
                     win_a, win_b, trellis_lut_addr, int(bits)
                 )
+        elif cutlass.const_expr(self.trellis_codebook == MUL1_E4M3):
+            e_lo, e_hi = packed_decode_trellis_mul1_e4m3_to_e4m3x8(
+                win_a,
+                win_b,
+                int(bits),
+            )
+            if cutlass.const_expr(self.is_fp16):
+                o0, o1 = fp8x4_e4m3_to_half2x2(e_lo)
+                o2, o3 = fp8x4_e4m3_to_half2x2(e_hi)
+            else:
+                o0, o1 = fp8x4_e4m3_to_bfloat2x2_native_sm120(e_lo)
+                o2, o3 = fp8x4_e4m3_to_bfloat2x2_native_sm120(e_hi)
         else:
             if cutlass.const_expr(self.trellis_direct_lut):
                 e_lo, e_hi = packed_decode_lut_e4m3_direct_to_e4m3x8(

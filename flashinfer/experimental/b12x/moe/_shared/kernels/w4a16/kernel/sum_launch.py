@@ -43,6 +43,7 @@ def compile_w4a16_topk_sum(
     broadcast_svh: bool = False,
     float32_output: bool = False,
     apply_topk_weights: bool | None = None,
+    output_dtype: str | None = None,
 ) -> W4A16TopKSumCompileResult:
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
     if route_ids_dtype not in (torch.int32, torch.int64):
@@ -50,6 +51,14 @@ def compile_w4a16_topk_sum(
     if apply_topk_weights is None:
         apply_topk_weights = _FP32_TOPK_WEIGHTS and not full_rotation
     apply_topk_weights = bool(apply_topk_weights)
+    if output_dtype is None:
+        resolved_output_dtype = (
+            "fp32" if (full_rotation or float32_output) else element_dtype
+        )
+    else:
+        resolved_output_dtype = str(output_dtype).lower()
+    if resolved_output_dtype not in {"fp32", "bf16", "fp16"}:
+        raise ValueError(f"unsupported top-k sum output_dtype {output_dtype!r}")
     route_cutlass_dtype = (
         cutlass.Int32 if route_ids_dtype == torch.int32 else cutlass.Int64
     )
@@ -65,7 +74,7 @@ def compile_w4a16_topk_sum(
         str(route_ids_dtype),
         bool(use_expert_map),
         bool(broadcast_svh),
-        bool(float32_output),
+        resolved_output_dtype,
         apply_topk_weights,
     )
     cached = _SUM_CACHE.get(cache_key)
@@ -80,8 +89,14 @@ def compile_w4a16_topk_sum(
         )
 
     fc2_fake = make_ptr(cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
-    output_dtype = cutlass.Float32 if full_rotation or float32_output else cutlass_dtype
-    output_fake = make_ptr(output_dtype, 16, cute.AddressSpace.gmem, assumed_align=16)
+    output_cutlass_dtype = (
+        cutlass.Float32
+        if resolved_output_dtype == "fp32"
+        else _cutlass_element_dtype(resolved_output_dtype)
+    )
+    output_fake = make_ptr(
+        output_cutlass_dtype, 16, cute.AddressSpace.gmem, assumed_align=16
+    )
     topk_weights_fake = make_ptr(
         cutlass.Float32, 4, cute.AddressSpace.gmem, assumed_align=4
     )
@@ -106,8 +121,9 @@ def compile_w4a16_topk_sum(
         route_num_experts=route_num_experts,
         use_expert_map=use_expert_map,
         broadcast_svh=broadcast_svh,
-        float32_output=float32_output,
+        float32_output=resolved_output_dtype == "fp32",
         apply_topk_weights=apply_topk_weights,
+        output_dtype=resolved_output_dtype,
     )
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
@@ -126,7 +142,7 @@ def compile_w4a16_topk_sum(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a16.topk_sum",
-            7,
+            8,
             cache_key,
         ),
     )
@@ -143,6 +159,7 @@ def compile_w4a16_topk_sum(
         use_expert_map=bool(use_expert_map),
         broadcast_svh=bool(broadcast_svh),
         apply_topk_weights=apply_topk_weights,
+        output_dtype=resolved_output_dtype,
     )
     attach_programs(result, compiled)
     _SUM_CACHE[cache_key] = result
@@ -192,6 +209,23 @@ def _w4a16_topk_sum_launch_flat(
             "B12X_W4A16_FP32_TOPK_WEIGHTS: this top-k sum applies router weights "
             "but none were passed"
         )
+    if output.dtype == torch.float32:
+        requested_output_dtype = "fp32"
+    elif output.dtype == torch.bfloat16:
+        requested_output_dtype = "bf16"
+    elif output.dtype == torch.float16:
+        requested_output_dtype = "fp16"
+    else:
+        raise TypeError(f"unsupported top-k sum output tensor dtype {output.dtype}")
+    if (
+        launcher is not None
+        and getattr(launcher, "output_dtype", None) is not None
+        and launcher.output_dtype != requested_output_dtype
+    ):
+        raise ValueError(
+            "prepared top-k sum output dtype differs from bound output tensor: "
+            f"planned={launcher.output_dtype!r}, actual={requested_output_dtype!r}"
+        )
     sum_kernel = launcher or compile_w4a16_topk_sum(
         m=m,
         topk=topk,
@@ -205,6 +239,7 @@ def _w4a16_topk_sum_launch_flat(
         use_expert_map=expert_map is not None,
         broadcast_svh=broadcast_svh,
         float32_output=output.dtype == torch.float32,
+        output_dtype=requested_output_dtype,
     )
     dummy_addr = output.data_ptr()
     weights_addr = dummy_addr if topk_weights is None else topk_weights.data_ptr()
@@ -226,8 +261,8 @@ def _w4a16_topk_sum_launch_flat(
         ),
         make_ptr(
             cutlass.Float32
-            if full_rotation or output.dtype == torch.float32
-            else _cutlass_element_dtype(element_dtype),
+            if requested_output_dtype == "fp32"
+            else _cutlass_element_dtype(requested_output_dtype),
             output.data_ptr(),
             cute.AddressSpace.gmem,
             assumed_align=16,

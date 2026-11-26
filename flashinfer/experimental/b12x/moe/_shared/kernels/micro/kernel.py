@@ -51,6 +51,7 @@ from b12x.moe._shared.kernels.activations import normalize_swiglu_limit_for_acti
 from b12x._lib.intrinsics.conversion import nvfp4_scale_from_amax
 from b12x._lib.intrinsics.conversion import pack_f32x2_to_f16x2
 from b12x._lib.intrinsics.trellis import packed_decode_lut_e4m3_to_e4m3x8
+from b12x._lib.intrinsics.trellis import packed_decode_trellis_mul1_e4m3_to_e4m3x8
 from b12x._lib.intrinsics.memory import prefetch_global_l2
 from b12x._lib.intrinsics.conversion import quant_dequant_2
 from b12x._lib.intrinsics.quantization import quant_dequant_e4m3_2
@@ -120,7 +121,12 @@ class MoEMicroKernelBackend:
         w13_layout: str = "w13",
         weight_layout: str = "modelopt",
         trellis_bits: int | None = None,
+        fc2_trellis_bits: int | None = None,
+        trellis_codebook: str = "lut_e4m3",
         trellis_intermediate_hadamard: bool = False,
+        trellis_full_rotation: bool = False,
+        trellis_broadcast_suh: bool = False,
+        trellis_broadcast_svh: bool = False,
     ):
         activation = normalize_moe_activation(activation)
         if int(compile_time_phase) not in {0, 1, 2, 3}:
@@ -148,20 +154,48 @@ class MoEMicroKernelBackend:
             raise ValueError(f"unsupported micro w13_layout {w13_layout!r}")
         if weight_layout not in {"modelopt", "trellis_t256"}:
             raise ValueError(f"unsupported micro weight_layout {weight_layout!r}")
+        trellis_codebook = str(trellis_codebook).lower()
         if weight_layout == "trellis_t256":
             if trellis_bits not in (2, 3, 4):
                 raise ValueError(
                     "trellis_t256 micro weights require trellis_bits in "
                     f"{{2, 3, 4}}, got {trellis_bits!r}"
                 )
+            resolved_fc2_bits = (
+                int(trellis_bits)
+                if fc2_trellis_bits is None
+                else int(fc2_trellis_bits)
+            )
+            if resolved_fc2_bits not in (2, 3, 4):
+                raise ValueError(
+                    "trellis_t256 micro weights require fc2_trellis_bits in "
+                    f"{{2, 3, 4}}, got {fc2_trellis_bits!r}"
+                )
+            if trellis_codebook not in {"lut_e4m3", "mul1_e4m3"}:
+                raise ValueError(
+                    "trellis_t256 micro weights require trellis_codebook in "
+                    f"{{'lut_e4m3', 'mul1_e4m3'}}, got {trellis_codebook!r}"
+                )
+            if trellis_full_rotation and trellis_intermediate_hadamard:
+                raise ValueError(
+                    "trellis_t256 micro full-rotation currently requires "
+                    "ordinary scaled_hadamard(128) expert boundaries"
+                )
             if not is_gated_moe_activation(activation):
                 raise ValueError(
                     "trellis_t256 micro weights require a gated activation"
                 )
-        elif trellis_bits is not None or trellis_intermediate_hadamard:
-            raise ValueError(
-                "trellis_bits/trellis_intermediate_hadamard require weight_layout 'trellis_t256'"
-            )
+        else:
+            if (
+                trellis_bits is not None
+                or fc2_trellis_bits is not None
+                or trellis_intermediate_hadamard
+                or trellis_full_rotation
+            ):
+                raise ValueError(
+                    "trellis options require weight_layout 'trellis_t256'"
+                )
+            resolved_fc2_bits = 0
         self.scale_format = scale_format
         self.scale_format_e8m0_k32 = scale_format == "e8m0_k32"
         self.e8m0_scale_layout = e8m0_scale_layout
@@ -194,7 +228,12 @@ class MoEMicroKernelBackend:
         self.weight_layout = weight_layout
         self.weight_layout_trellis256 = weight_layout == "trellis_t256"
         self.trellis_bits = 0 if trellis_bits is None else int(trellis_bits)
+        self.fc2_trellis_bits = resolved_fc2_bits
+        self.trellis_codebook = trellis_codebook if self.weight_layout_trellis256 else "lut_e4m3"
         self.trellis_intermediate_hadamard = bool(trellis_intermediate_hadamard)
+        self.trellis_full_rotation = bool(trellis_full_rotation)
+        self.trellis_broadcast_suh = bool(trellis_broadcast_suh)
+        self.trellis_broadcast_svh = bool(trellis_broadcast_svh)
         self.trellis_ksplit = 1
         self.trellis_scratch_u32 = 0
         self._cfg = None
@@ -220,7 +259,12 @@ class MoEMicroKernelBackend:
             self.a8_mx_mode,
             self.weight_layout,
             self.trellis_bits,
+            self.fc2_trellis_bits,
+            self.trellis_codebook,
             self.trellis_intermediate_hadamard,
+            self.trellis_full_rotation,
+            self.trellis_broadcast_suh,
+            self.trellis_broadcast_svh,
             self.trellis_ksplit,
             self.scale_format,
             self.e8m0_scale_layout,
@@ -629,12 +673,19 @@ class MoEMicroKernelBackend:
         fc1_tasks = m * cfg.num_topk * cfg.fc1_chunks
         w4a16_rowpair_fc2 = bool(self.w4a16_mode and m > 1 and cfg.fc2_n_chunks == 1)
         half_cta_fc2 = bool(
-            (self.compile_time_phase == 2 and m == 1)
-            or (self.compile_time_phase == 3 and cfg.fc2_n_chunks == 1)
+            not self.weight_layout_trellis256
+            and (
+                (self.compile_time_phase == 2 and m == 1)
+                or (self.compile_time_phase == 3 and cfg.fc2_n_chunks == 1)
+            )
         )
         m1_fc2_rows = _K_PER_CTA if half_cta_fc2 else _K_PER_CTA * 2
         if self.weight_layout_trellis256:
-            fc2_tasks = (m * cfg.k_dim) // 16
+            fc2_tasks = (
+                (m * (cfg.k_dim // 128))
+                if self.trellis_full_rotation
+                else ((m * cfg.k_dim) // 16)
+            )
         elif m == 1:
             fc2_tasks = cfg.k_dim // m1_fc2_rows
         elif w4a16_rowpair_fc2:
@@ -2215,7 +2266,27 @@ class MoEMicroKernelBackend:
 
     @cute.jit
     def _trellis_gated_value(self, gate: Float32, up: Float32) -> Float32:
-        sigmoid = cute.arch.rcp_approx(Float32(1.0) + cute.math.exp(-gate))
+        if cutlass.const_expr(self.has_swiglu_limit):
+            limit = Float32(self.swiglu_limit)
+            neg_limit = Float32(-self.swiglu_limit)
+            if cutlass.const_expr(not self.swiglu_clamp_after_silu):
+                if gate > limit:
+                    gate = limit
+            if up > limit:
+                up = limit
+            if up < neg_limit:
+                up = neg_limit
+        sigmoid_arg = gate
+        up_term = up
+        if cutlass.const_expr(self.is_swigluoai):
+            sigmoid_arg = Float32(self.swiglu_alpha) * gate
+            up_term = up + Float32(self.swiglu_beta)
+        if cutlass.const_expr(self.has_swiglu_limit or self.is_swigluoai):
+            sigmoid = Float32(1.0) / (
+                Float32(1.0) + cute.math.exp(-sigmoid_arg, fastmath=False)
+            )
+        else:
+            sigmoid = cute.arch.rcp_approx(Float32(1.0) + cute.math.exp(-sigmoid_arg))
         if cutlass.const_expr(self.is_situ):
             beta = Float32(SITU_DEFAULT_BETA)
             linear_beta = Float32(SITU_DEFAULT_LINEAR_BETA)
@@ -2226,7 +2297,11 @@ class MoEMicroKernelBackend:
                 * linear_beta
                 * cute.math.tanh(up / linear_beta)
             )
-        return gate * sigmoid * up
+        activated = gate * sigmoid
+        if cutlass.const_expr(self.has_swiglu_limit and self.swiglu_clamp_after_silu):
+            if activated > Float32(self.swiglu_limit):
+                activated = Float32(self.swiglu_limit)
+        return activated * up_term
 
     @cute.kernel
     def kernel(
@@ -2248,6 +2323,9 @@ class MoEMicroKernelBackend:
         barrier_epoch: cute.Tensor,
         trellis_lut: cute.Tensor,
         trellis_rotations: cute.Tensor,
+        trellis_suh_gate: cute.Tensor,
+        trellis_suh_up: cute.Tensor,
+        trellis_svh: cute.Tensor,
         route_expert_limit: Int32,
         m_val: Int32,
     ):
@@ -2271,6 +2349,7 @@ class MoEMicroKernelBackend:
                 route_expert_limit,
                 scatter_output,
                 trellis_lut,
+                trellis_svh,
             )
             return
         is_cta_leader = Int32(1) if Int32(tidx) == Int32(0) else Int32(0)
@@ -2305,19 +2384,27 @@ class MoEMicroKernelBackend:
             trellis_red = cute.make_tensor(
                 trellis_red_ptr, cute.make_layout(2 * cfg.i_chunk)
             )
-            # Value table in shared memory: every decode gathers eight
-            # bytes from it, so keep those trips off the L1/global path.
-            trellis_lut_smem_ptr = cute.arch.alloc_smem(Uint32, 1024)
-            trellis_lut_smem = cute.make_tensor(
-                trellis_lut_smem_ptr, cute.make_layout(1024)
-            )
-            trellis_lut_u32 = cute.recast_tensor(trellis_lut, Uint32)
-            lut_i = tidx
-            while lut_i < Int32(1024):
-                trellis_lut_smem[lut_i] = Uint32(trellis_lut_u32[lut_i])
-                lut_i += Int32(self.launch_block_dim)
-            cute.arch.sync_threads()
-            trellis_lut_smem_addr = trellis_lut_smem_ptr.toint()
+            if cutlass.const_expr(self.trellis_full_rotation):
+                smem_xh_up_ptr = cute.arch.alloc_smem(Uint32, cfg.smem_xh_size)
+                smem_xh_up = cute.make_tensor(
+                    smem_xh_up_ptr, cute.make_layout(cfg.smem_xh_size)
+                )
+            if cutlass.const_expr(self.trellis_codebook == "lut_e4m3"):
+                # Value table in shared memory: every decode gathers eight
+                # bytes from it, so keep those trips off the L1/global path.
+                trellis_lut_smem_ptr = cute.arch.alloc_smem(Uint32, 1024)
+                trellis_lut_smem = cute.make_tensor(
+                    trellis_lut_smem_ptr, cute.make_layout(1024)
+                )
+                trellis_lut_u32 = cute.recast_tensor(trellis_lut, Uint32)
+                lut_i = tidx
+                while lut_i < Int32(1024):
+                    trellis_lut_smem[lut_i] = Uint32(trellis_lut_u32[lut_i])
+                    lut_i += Int32(self.launch_block_dim)
+                cute.arch.sync_threads()
+                trellis_lut_smem_addr = trellis_lut_smem_ptr.toint()
+            else:
+                trellis_lut_smem_addr = Int64(0)
 
         warp_id = tidx // Int32(32)
         lane = tidx % Int32(32)
@@ -2404,6 +2491,7 @@ class MoEMicroKernelBackend:
                 cute.arch.sync_threads()
         else:
             prev_t = Int32(-1)
+            prev_eid = Int32(-1)
         while fc1_task < fc1_task_count:
             if cutlass.const_expr(
                 self.w4a16_mode
@@ -2450,7 +2538,91 @@ class MoEMicroKernelBackend:
                     alpha_fc1 = alpha_fc1 * gs_fc1
 
             # ---- Input quantization ----
-            if cutlass.const_expr(cfg.k_segments != 2 or self.weight_layout_trellis256):
+            if cutlass.const_expr(
+                self.weight_layout_trellis256 and self.trellis_full_rotation
+            ):
+                need_quant = Int32(1)
+                if cutlass.const_expr(self.trellis_broadcast_suh):
+                    need_quant = Int32(1) if t != prev_t else Int32(0)
+                else:
+                    need_quant = (
+                        Int32(1)
+                        if (t != prev_t or eid != prev_eid)
+                        else Int32(0)
+                    )
+                if need_quant > Int32(0):
+                    in_blk128 = warp_id
+                    while in_blk128 < Int32(cfg.k_dim // 128):
+                        col0 = in_blk128 * Int32(128) + lane * Int32(4)
+                        x_base = t * Int32(cfg.k_dim) + col0
+                        s_base = (
+                            col0
+                            if cutlass.const_expr(self.trellis_broadcast_suh)
+                            else eid * Int32(cfg.k_dim) + col0
+                        )
+                        x0 = Float32(
+                            cutlass.Float16(Float32(a_input[x_base + Int32(0)]))
+                        )
+                        x1 = Float32(
+                            cutlass.Float16(Float32(a_input[x_base + Int32(1)]))
+                        )
+                        x2 = Float32(
+                            cutlass.Float16(Float32(a_input[x_base + Int32(2)]))
+                        )
+                        x3 = Float32(
+                            cutlass.Float16(Float32(a_input[x_base + Int32(3)]))
+                        )
+                        sg0 = Float32(trellis_suh_gate[s_base + Int32(0)])
+                        sg1 = Float32(trellis_suh_gate[s_base + Int32(1)])
+                        sg2 = Float32(trellis_suh_gate[s_base + Int32(2)])
+                        sg3 = Float32(trellis_suh_gate[s_base + Int32(3)])
+                        su0 = Float32(trellis_suh_up[s_base + Int32(0)])
+                        su1 = Float32(trellis_suh_up[s_base + Int32(1)])
+                        su2 = Float32(trellis_suh_up[s_base + Int32(2)])
+                        su3 = Float32(trellis_suh_up[s_base + Int32(3)])
+                        g0 = Float32(cutlass.Float16(x0 * sg0))
+                        g1 = Float32(cutlass.Float16(x1 * sg1))
+                        g2 = Float32(cutlass.Float16(x2 * sg2))
+                        g3 = Float32(cutlass.Float16(x3 * sg3))
+                        u0 = Float32(cutlass.Float16(x0 * su0))
+                        u1 = Float32(cutlass.Float16(x1 * su1))
+                        u2 = Float32(cutlass.Float16(x2 * su2))
+                        u3 = Float32(cutlass.Float16(x3 * su3))
+                        gh0, gh1, gh2, gh3 = _w4a8_had128_quad(g0, g1, g2, g3, lane)
+                        uh0, uh1, uh2, uh3 = _w4a8_had128_quad(u0, u1, u2, u3, lane)
+                        g_peak = fmax_f32(
+                            fmax_f32(fmax_f32(gh0, -gh0), fmax_f32(gh1, -gh1)),
+                            fmax_f32(fmax_f32(gh2, -gh2), fmax_f32(gh3, -gh3)),
+                        )
+                        u_peak = fmax_f32(
+                            fmax_f32(fmax_f32(uh0, -uh0), fmax_f32(uh1, -uh1)),
+                            fmax_f32(fmax_f32(uh2, -uh2), fmax_f32(uh3, -uh3)),
+                        )
+                        for _st in cutlass.range_constexpr(3):
+                            g_peer = Float32(
+                                cute.arch.shuffle_sync_bfly(g_peak, offset=1 << _st)
+                            )
+                            u_peer = Float32(
+                                cute.arch.shuffle_sync_bfly(u_peak, offset=1 << _st)
+                            )
+                            g_peak = fmax_f32(g_peak, g_peer)
+                            u_peak = fmax_f32(u_peak, u_peer)
+                        g_scale32, g_inv32 = mx_scale_from_amax32(g_peak)
+                        u_scale32, u_inv32 = mx_scale_from_amax32(u_peak)
+                        gq0, gq1 = quant_dequant_e4m3_2(gh0, gh1, g_inv32, g_scale32)
+                        gq2, gq3 = quant_dequant_e4m3_2(gh2, gh3, g_inv32, g_scale32)
+                        uq0, uq1 = quant_dequant_e4m3_2(uh0, uh1, u_inv32, u_scale32)
+                        uq2, uq3 = quant_dequant_e4m3_2(uh2, uh3, u_inv32, u_scale32)
+                        phys_pair = in_blk128 * Int32(65) + lane * Int32(2)
+                        smem_xh[phys_pair + Int32(0)] = pack_f32x2_to_f16x2(gq0, gq1)
+                        smem_xh[phys_pair + Int32(1)] = pack_f32x2_to_f16x2(gq2, gq3)
+                        smem_xh_up[phys_pair + Int32(0)] = pack_f32x2_to_f16x2(uq0, uq1)
+                        smem_xh_up[phys_pair + Int32(1)] = pack_f32x2_to_f16x2(uq2, uq3)
+                        in_blk128 += Int32(_NUM_WARPS)
+                    prev_t = t
+                    prev_eid = eid
+                cute.arch.sync_threads()
+            elif cutlass.const_expr(cfg.k_segments != 2 or self.weight_layout_trellis256):
                 need_quant = Int32(1)
                 if cutlass.const_expr(self.share_input_across_experts):
                     need_quant = Int32(1) if t != prev_t else Int32(0)
@@ -2575,18 +2747,40 @@ class MoEMicroKernelBackend:
                     )
                     x01 = Uint32(smem_xh[tr_xb + tr_r])
                     x89 = Uint32(smem_xh[tr_xb + tr_r + Int32(4)])
+                    if cutlass.const_expr(self.trellis_full_rotation):
+                        xu01 = Uint32(smem_xh_up[tr_xb + tr_r])
+                        xu89 = Uint32(smem_xh_up[tr_xb + tr_r + Int32(4)])
+                    else:
+                        xu01 = x01
+                        xu89 = x89
                     merged = (Int64(ga) << Int64(32)) | Int64(gb)
                     win_a = Uint32(merged >> Int64(tr_s2))
                     win_b = Uint32(merged >> Int64(tr_s2 + Int32(4 * tr_bits)))
                     merged_u = (Int64(ua) << Int64(32)) | Int64(ub)
                     win_ua = Uint32(merged_u >> Int64(tr_s2))
                     win_ub = Uint32(merged_u >> Int64(tr_s2 + Int32(4 * tr_bits)))
-                    g_lo, g_hi = packed_decode_lut_e4m3_to_e4m3x8(
-                        win_a, win_b, tr_lut_addr, tr_bits, value_table_in_shared=True
-                    )
-                    u_lo, u_hi = packed_decode_lut_e4m3_to_e4m3x8(
-                        win_ua, win_ub, tr_lut_addr, tr_bits, value_table_in_shared=True
-                    )
+                    if cutlass.const_expr(self.trellis_codebook == "mul1_e4m3"):
+                        g_lo, g_hi = packed_decode_trellis_mul1_e4m3_to_e4m3x8(
+                            win_a, win_b, tr_bits
+                        )
+                        u_lo, u_hi = packed_decode_trellis_mul1_e4m3_to_e4m3x8(
+                            win_ua, win_ub, tr_bits
+                        )
+                    else:
+                        g_lo, g_hi = packed_decode_lut_e4m3_to_e4m3x8(
+                            win_a,
+                            win_b,
+                            tr_lut_addr,
+                            tr_bits,
+                            value_table_in_shared=True,
+                        )
+                        u_lo, u_hi = packed_decode_lut_e4m3_to_e4m3x8(
+                            win_ua,
+                            win_ub,
+                            tr_lut_addr,
+                            tr_bits,
+                            value_table_in_shared=True,
+                        )
                     g01, g23 = fp8x4_e4m3_to_half2x2(g_lo)
                     gh01, gh23 = fp8x4_e4m3_to_half2x2(g_hi)
                     u01, u23 = fp8x4_e4m3_to_half2x2(u_lo)
@@ -2595,10 +2789,10 @@ class MoEMicroKernelBackend:
                     pg_lo += _f16x2_dot_sum_f32acc(g23, x89)
                     pg_hi += _f16x2_dot_sum_f32acc(gh01, x01)
                     pg_hi += _f16x2_dot_sum_f32acc(gh23, x89)
-                    pu_lo += _f16x2_dot_sum_f32acc(u01, x01)
-                    pu_lo += _f16x2_dot_sum_f32acc(u23, x89)
-                    pu_hi += _f16x2_dot_sum_f32acc(uh01, x01)
-                    pu_hi += _f16x2_dot_sum_f32acc(uh23, x89)
+                    pu_lo += _f16x2_dot_sum_f32acc(u01, xu01)
+                    pu_lo += _f16x2_dot_sum_f32acc(u23, xu89)
+                    pu_hi += _f16x2_dot_sum_f32acc(uh01, xu01)
+                    pu_hi += _f16x2_dot_sum_f32acc(uh23, xu89)
                     tr_k16 += Int32(1)
                 # Close the K quarters of each output row within the quad.
                 pg_lo += Float32(cute.arch.shuffle_sync_bfly(pg_lo, offset=1))
@@ -5401,6 +5595,7 @@ class MoEMicroKernelBackend:
             route_expert_limit,
             scatter_output,
             trellis_lut,
+            trellis_svh,
         )
 
     @cute.jit
@@ -5416,15 +5611,16 @@ class MoEMicroKernelBackend:
         intermediate: cute.Tensor,
         topk_ids: cute.Tensor,
         topk_weights: cute.Tensor,
+        route_expert_limit: Int32,
         scatter_output: cute.Tensor,
         trellis_lut: cute.Tensor,
+        trellis_svh: cute.Tensor,
     ):
-        """Trellis FC2: one 16-row output tile per task, one K16 window of
-        the intermediate per warp step, top-k routes accumulated serially
-        against the plain f16-pair intermediate the trellis FC1 stored."""
+        """Trellis FC2: 16-row tile (or 128-row H128 slab under full rotation)
+        per task, accumulating top-k routes against the f16-pair intermediate."""
 
         cfg = self._cfg
-        tr_bits = self.trellis_bits
+        tr_bits = self.fc2_trellis_bits
         tr_tu = 8 * tr_bits
         tr_k16i = cfg.n // 16
         tr_n16k = cfg.k_dim // 16
@@ -5432,16 +5628,231 @@ class MoEMicroKernelBackend:
         tr_eu2 = tr_k16i * tr_row2
         tr_r = lane & Int32(3)
         tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(lane, tr_bits)
-        fc2_lut_ptr = cute.arch.alloc_smem(Uint32, 1024)
-        fc2_lut = cute.make_tensor(fc2_lut_ptr, cute.make_layout(1024))
-        fc2_lut_u32 = cute.recast_tensor(trellis_lut, Uint32)
-        fc2_tid = warp_id * Int32(32) + lane
-        lut_i = fc2_tid
-        while lut_i < Int32(1024):
-            fc2_lut[lut_i] = Uint32(fc2_lut_u32[lut_i])
-            lut_i += Int32(_NUM_WARPS * 32)
-        cute.arch.sync_threads()
-        tr_lut_addr = fc2_lut_ptr.toint()
+        if cutlass.const_expr(self.trellis_codebook == "lut_e4m3"):
+            fc2_lut_ptr = cute.arch.alloc_smem(Uint32, 1024)
+            fc2_lut = cute.make_tensor(fc2_lut_ptr, cute.make_layout(1024))
+            fc2_lut_u32 = cute.recast_tensor(trellis_lut, Uint32)
+            fc2_tid = warp_id * Int32(32) + lane
+            lut_i = fc2_tid
+            while lut_i < Int32(1024):
+                fc2_lut[lut_i] = Uint32(fc2_lut_u32[lut_i])
+                lut_i += Int32(_NUM_WARPS * 32)
+            cute.arch.sync_threads()
+            tr_lut_addr = fc2_lut_ptr.toint()
+        else:
+            tr_lut_addr = Int64(0)
+        if cutlass.const_expr(self.trellis_full_rotation):
+            red_ptr = cute.arch.alloc_smem(Float32, 128)
+            red = cute.make_tensor(red_ptr, cute.make_layout(128))
+            tr_blk128_cnt = cfg.k_dim // 128
+            tr_k16_half = (tr_k16i + 1) // 2
+            tile_local = warp_id & Int32(7)
+            khalf = warp_id >> Int32(3)
+            w16_start = khalf * Int32(tr_k16_half)
+            w16_end = w16_start + Int32(tr_k16_half)
+            if w16_end > Int32(tr_k16i):
+                w16_end = Int32(tr_k16i)
+            tr_n0 = Int32(2) * (lane >> Int32(3)) + ((lane >> Int32(2)) & Int32(1))
+            tr_row_lo = tile_local * Int32(16) + tr_n0
+            tr_row_hi = tr_row_lo + Int32(8)
+            tr_leader = (lane & Int32(3)) == Int32(0)
+            task_count = m_val * Int32(tr_blk128_cnt)
+            fc2_task = Int32(bidx_x)
+            while fc2_task < task_count:
+                blk128 = fc2_task % Int32(tr_blk128_cnt)
+                t = fc2_task // Int32(tr_blk128_cnt)
+                tile = blk128 * Int32(8) + tile_local
+                col0 = blk128 * Int32(128) + lane * Int32(4)
+                if cutlass.const_expr(self.trellis_broadcast_svh):
+                    acc_lo = Float32(0.0)
+                    acc_hi = Float32(0.0)
+                    kk = Int32(0)
+                    while kk < Int32(cfg.num_topk):
+                        eid_addr = t * Int32(cfg.num_topk) + kk
+                        eid, route_w, route_active = self._fc2_route(
+                            topk_ids, topk_weights, eid_addr, route_expert_limit
+                        )
+                        if route_active > Int32(0):
+                            scale_lane = Float32(w2_alphas[eid]) * route_w
+                            base_e = Int64(eid) * Int64(tr_eu2) + Int64(tile) * Int64(
+                                tr_tu
+                            )
+                            x_base = t * Int32(cfg.inter_u32) + kk * Int32(cfg.n // 2)
+                            p_lo = Float32(0.0)
+                            p_hi = Float32(0.0)
+                            w16 = w16_start
+                            while w16 < w16_end:
+                                x01 = Uint32(
+                                    intermediate[x_base + w16 * Int32(8) + tr_r]
+                                )
+                                x89 = Uint32(
+                                    intermediate[
+                                        x_base + w16 * Int32(8) + tr_r + Int32(4)
+                                    ]
+                                )
+                                off = base_e + Int64(w16) * Int64(tr_row2)
+                                wa = ld_global_nc_u32(
+                                    w2_base_addr + ((off + Int64(tr_ia)) << Int64(2))
+                                )
+                                wb = ld_global_nc_u32(
+                                    w2_base_addr + ((off + Int64(tr_ib)) << Int64(2))
+                                )
+                                merged = (Int64(wa) << Int64(32)) | Int64(wb)
+                                win_a = Uint32(merged >> Int64(tr_s2))
+                                win_b = Uint32(
+                                    merged >> Int64(tr_s2 + Int32(4 * tr_bits))
+                                )
+                                if cutlass.const_expr(
+                                    self.trellis_codebook == "mul1_e4m3"
+                                ):
+                                    d_lo, d_hi = (
+                                        packed_decode_trellis_mul1_e4m3_to_e4m3x8(
+                                            win_a, win_b, tr_bits
+                                        )
+                                    )
+                                else:
+                                    d_lo, d_hi = packed_decode_lut_e4m3_to_e4m3x8(
+                                        win_a,
+                                        win_b,
+                                        tr_lut_addr,
+                                        tr_bits,
+                                        value_table_in_shared=True,
+                                    )
+                                d01, d23 = fp8x4_e4m3_to_half2x2(d_lo)
+                                dh01, dh23 = fp8x4_e4m3_to_half2x2(d_hi)
+                                p_lo += _f16x2_dot_sum_f32acc(d01, x01)
+                                p_lo += _f16x2_dot_sum_f32acc(d23, x89)
+                                p_hi += _f16x2_dot_sum_f32acc(dh01, x01)
+                                p_hi += _f16x2_dot_sum_f32acc(dh23, x89)
+                                w16 += Int32(1)
+                            acc_lo += scale_lane * p_lo
+                            acc_hi += scale_lane * p_hi
+                        kk += Int32(1)
+                    acc_lo += Float32(cute.arch.shuffle_sync_bfly(acc_lo, offset=1))
+                    acc_lo += Float32(cute.arch.shuffle_sync_bfly(acc_lo, offset=2))
+                    acc_hi += Float32(cute.arch.shuffle_sync_bfly(acc_hi, offset=1))
+                    acc_hi += Float32(cute.arch.shuffle_sync_bfly(acc_hi, offset=2))
+                    if khalf == Int32(1) and tr_leader:
+                        red[tr_row_lo] = acc_lo
+                        red[tr_row_hi] = acc_hi
+                    cute.arch.sync_threads()
+                    if khalf == Int32(0) and tr_leader:
+                        red[tr_row_lo] = red[tr_row_lo] + acc_lo
+                        red[tr_row_hi] = red[tr_row_hi] + acc_hi
+                    cute.arch.sync_threads()
+                    if warp_id == Int32(0):
+                        v0 = Float32(red[lane * Int32(4) + Int32(0)])
+                        v1 = Float32(red[lane * Int32(4) + Int32(1)])
+                        v2 = Float32(red[lane * Int32(4) + Int32(2)])
+                        v3 = Float32(red[lane * Int32(4) + Int32(3)])
+                        h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+                        h0 *= Float32(trellis_svh[col0 + Int32(0)])
+                        h1 *= Float32(trellis_svh[col0 + Int32(1)])
+                        h2 *= Float32(trellis_svh[col0 + Int32(2)])
+                        h3 *= Float32(trellis_svh[col0 + Int32(3)])
+                        out_base = t * Int32(cfg.k_dim) + col0
+                        scatter_output[out_base + Int32(0)] = BFloat16(h0)
+                        scatter_output[out_base + Int32(1)] = BFloat16(h1)
+                        scatter_output[out_base + Int32(2)] = BFloat16(h2)
+                        scatter_output[out_base + Int32(3)] = BFloat16(h3)
+                    cute.arch.sync_threads()
+                else:
+                    out0 = Float32(0.0)
+                    out1 = Float32(0.0)
+                    out2 = Float32(0.0)
+                    out3 = Float32(0.0)
+                    kk = Int32(0)
+                    while kk < Int32(cfg.num_topk):
+                        eid_addr = t * Int32(cfg.num_topk) + kk
+                        eid, route_w, route_active = self._fc2_route(
+                            topk_ids, topk_weights, eid_addr, route_expert_limit
+                        )
+                        p_lo = Float32(0.0)
+                        p_hi = Float32(0.0)
+                        if route_active > Int32(0):
+                            base_e = Int64(eid) * Int64(tr_eu2) + Int64(tile) * Int64(
+                                tr_tu
+                            )
+                            x_base = t * Int32(cfg.inter_u32) + kk * Int32(cfg.n // 2)
+                            w16 = w16_start
+                            while w16 < w16_end:
+                                x01 = Uint32(
+                                    intermediate[x_base + w16 * Int32(8) + tr_r]
+                                )
+                                x89 = Uint32(
+                                    intermediate[
+                                        x_base + w16 * Int32(8) + tr_r + Int32(4)
+                                    ]
+                                )
+                                off = base_e + Int64(w16) * Int64(tr_row2)
+                                wa = ld_global_nc_u32(
+                                    w2_base_addr + ((off + Int64(tr_ia)) << Int64(2))
+                                )
+                                wb = ld_global_nc_u32(
+                                    w2_base_addr + ((off + Int64(tr_ib)) << Int64(2))
+                                )
+                                merged = (Int64(wa) << Int64(32)) | Int64(wb)
+                                win_a = Uint32(merged >> Int64(tr_s2))
+                                win_b = Uint32(
+                                    merged >> Int64(tr_s2 + Int32(4 * tr_bits))
+                                )
+                                if cutlass.const_expr(
+                                    self.trellis_codebook == "mul1_e4m3"
+                                ):
+                                    d_lo, d_hi = (
+                                        packed_decode_trellis_mul1_e4m3_to_e4m3x8(
+                                            win_a, win_b, tr_bits
+                                        )
+                                    )
+                                else:
+                                    d_lo, d_hi = packed_decode_lut_e4m3_to_e4m3x8(
+                                        win_a,
+                                        win_b,
+                                        tr_lut_addr,
+                                        tr_bits,
+                                        value_table_in_shared=True,
+                                    )
+                                d01, d23 = fp8x4_e4m3_to_half2x2(d_lo)
+                                dh01, dh23 = fp8x4_e4m3_to_half2x2(d_hi)
+                                p_lo += _f16x2_dot_sum_f32acc(d01, x01)
+                                p_lo += _f16x2_dot_sum_f32acc(d23, x89)
+                                p_hi += _f16x2_dot_sum_f32acc(dh01, x01)
+                                p_hi += _f16x2_dot_sum_f32acc(dh23, x89)
+                                w16 += Int32(1)
+                        p_lo += Float32(cute.arch.shuffle_sync_bfly(p_lo, offset=1))
+                        p_lo += Float32(cute.arch.shuffle_sync_bfly(p_lo, offset=2))
+                        p_hi += Float32(cute.arch.shuffle_sync_bfly(p_hi, offset=1))
+                        p_hi += Float32(cute.arch.shuffle_sync_bfly(p_hi, offset=2))
+                        if khalf == Int32(1) and tr_leader:
+                            red[tr_row_lo] = p_lo
+                            red[tr_row_hi] = p_hi
+                        cute.arch.sync_threads()
+                        if khalf == Int32(0) and tr_leader:
+                            red[tr_row_lo] = red[tr_row_lo] + p_lo
+                            red[tr_row_hi] = red[tr_row_hi] + p_hi
+                        cute.arch.sync_threads()
+                        if warp_id == Int32(0) and route_active > Int32(0):
+                            scale_lane = Float32(w2_alphas[eid]) * route_w
+                            v0 = Float32(red[lane * Int32(4) + Int32(0)])
+                            v1 = Float32(red[lane * Int32(4) + Int32(1)])
+                            v2 = Float32(red[lane * Int32(4) + Int32(2)])
+                            v3 = Float32(red[lane * Int32(4) + Int32(3)])
+                            h0, h1, h2, h3 = _w4a8_had128_quad(v0, v1, v2, v3, lane)
+                            s_base = eid * Int32(cfg.k_dim) + col0
+                            out0 += h0 * Float32(trellis_svh[s_base + Int32(0)]) * scale_lane
+                            out1 += h1 * Float32(trellis_svh[s_base + Int32(1)]) * scale_lane
+                            out2 += h2 * Float32(trellis_svh[s_base + Int32(2)]) * scale_lane
+                            out3 += h3 * Float32(trellis_svh[s_base + Int32(3)]) * scale_lane
+                        cute.arch.sync_threads()
+                        kk += Int32(1)
+                    if warp_id == Int32(0):
+                        out_base = t * Int32(cfg.k_dim) + col0
+                        scatter_output[out_base + Int32(0)] = BFloat16(out0)
+                        scatter_output[out_base + Int32(1)] = BFloat16(out1)
+                        scatter_output[out_base + Int32(2)] = BFloat16(out2)
+                        scatter_output[out_base + Int32(3)] = BFloat16(out3)
+                fc2_task += Int32(gdim_x)
+            return
         red_ptr = cute.arch.alloc_smem(Float32, _NUM_WARPS * 16)
         red = cute.make_tensor(red_ptr, cute.make_layout(_NUM_WARPS * 16))
         task_count = m_val * Int32(tr_n16k)
@@ -5476,9 +5887,18 @@ class MoEMicroKernelBackend:
                     merged = (Int64(wa) << Int64(32)) | Int64(wb)
                     win_a = Uint32(merged >> Int64(tr_s2))
                     win_b = Uint32(merged >> Int64(tr_s2 + Int32(4 * tr_bits)))
-                    d_lo, d_hi = packed_decode_lut_e4m3_to_e4m3x8(
-                        win_a, win_b, tr_lut_addr, tr_bits, value_table_in_shared=True
-                    )
+                    if cutlass.const_expr(self.trellis_codebook == "mul1_e4m3"):
+                        d_lo, d_hi = packed_decode_trellis_mul1_e4m3_to_e4m3x8(
+                            win_a, win_b, tr_bits
+                        )
+                    else:
+                        d_lo, d_hi = packed_decode_lut_e4m3_to_e4m3x8(
+                            win_a,
+                            win_b,
+                            tr_lut_addr,
+                            tr_bits,
+                            value_table_in_shared=True,
+                        )
                     d01, d23 = fp8x4_e4m3_to_half2x2(d_lo)
                     dh01, dh23 = fp8x4_e4m3_to_half2x2(d_hi)
                     p_lo += _f16x2_dot_sum_f32acc(d01, x01)
@@ -5525,6 +5945,7 @@ class MoEMicroKernelBackend:
         route_expert_limit: Int32,
         scatter_output: cute.Tensor,
         trellis_lut: cute.Tensor,
+        trellis_svh: cute.Tensor,
     ):
         # FC2 is intentionally factored out so native NVFP4 decode can run it
         # in a second, non-cooperative launch after FC1 has materialized the
@@ -5544,8 +5965,10 @@ class MoEMicroKernelBackend:
                 intermediate,
                 topk_ids,
                 topk_weights,
+                route_expert_limit,
                 scatter_output,
                 trellis_lut,
+                trellis_svh,
             )
         # ---- m==1 FC2 rowpair ----
         if cutlass.const_expr(
@@ -5695,6 +6118,9 @@ class MoEMicroKernelBackend:
         stream,
         trellis_lut_ptr: cute.Pointer | None = None,
         trellis_rot_ptr: cute.Pointer | None = None,
+        trellis_suh_gate_ptr: cute.Pointer | None = None,
+        trellis_suh_up_ptr: cute.Pointer | None = None,
+        trellis_svh_ptr: cute.Pointer | None = None,
     ):
         cfg = self._cfg
         a_input = cute.make_tensor(x_ptr, cute.make_layout(Int32(m_val * cfg.k_dim)))
@@ -5788,6 +6214,45 @@ class MoEMicroKernelBackend:
                 if cutlass.const_expr(trellis_rot_ptr is not None)
                 else barrier_count
             ),
+            (
+                cute.make_tensor(
+                    trellis_suh_gate_ptr,
+                    cute.make_layout(
+                        Int32(
+                            (1 if self.trellis_broadcast_suh else cfg.weight_E)
+                            * cfg.k_dim
+                        )
+                    ),
+                )
+                if cutlass.const_expr(trellis_suh_gate_ptr is not None)
+                else barrier_count
+            ),
+            (
+                cute.make_tensor(
+                    trellis_suh_up_ptr,
+                    cute.make_layout(
+                        Int32(
+                            (1 if self.trellis_broadcast_suh else cfg.weight_E)
+                            * cfg.k_dim
+                        )
+                    ),
+                )
+                if cutlass.const_expr(trellis_suh_up_ptr is not None)
+                else barrier_count
+            ),
+            (
+                cute.make_tensor(
+                    trellis_svh_ptr,
+                    cute.make_layout(
+                        Int32(
+                            (1 if self.trellis_broadcast_svh else cfg.weight_E)
+                            * cfg.k_dim
+                        )
+                    ),
+                )
+                if cutlass.const_expr(trellis_svh_ptr is not None)
+                else barrier_count
+            ),
             route_expert_limit,
             m_val,
         ).launch(
@@ -5828,6 +6293,9 @@ class MoEMicroKernelBackend:
         grid_x: int,
         trellis_lut: torch.Tensor | None = None,
         trellis_rotations: torch.Tensor | None = None,
+        trellis_suh_gate: torch.Tensor | None = None,
+        trellis_suh_up: torch.Tensor | None = None,
+        trellis_svh: torch.Tensor | None = None,
     ):
         def ptr(dt, t):
             return make_ptr(dt, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
@@ -5863,6 +6331,30 @@ class MoEMicroKernelBackend:
                         trellis_rotations.data_ptr(),
                         cute.AddressSpace.gmem,
                         assumed_align=16,
+                    ),
+                    *(
+                        (
+                            make_ptr(
+                                cutlass.Float16,
+                                trellis_suh_gate.data_ptr(),
+                                cute.AddressSpace.gmem,
+                                assumed_align=16,
+                            ),
+                            make_ptr(
+                                cutlass.Float16,
+                                trellis_suh_up.data_ptr(),
+                                cute.AddressSpace.gmem,
+                                assumed_align=16,
+                            ),
+                            make_ptr(
+                                cutlass.Float16,
+                                trellis_svh.data_ptr(),
+                                cute.AddressSpace.gmem,
+                                assumed_align=16,
+                            ),
+                        )
+                        if trellis_suh_gate is not None
+                        else ()
                     ),
                 )
                 if trellis_lut is not None
