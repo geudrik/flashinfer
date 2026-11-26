@@ -227,12 +227,12 @@ def _resolve_exl3_hadamard_128(hadamard_128):
     if hadamard_128 is None:
         try:
             import exllamav3_ext
-        except ImportError as exc:
-            raise RuntimeError(
-                "run_trellis256_dense requires exllamav3_ext.had_r_128 for the "
-                "EXL3 input/output rotations"
-            ) from exc
-        hadamard_128 = exllamav3_ext.had_r_128
+
+            hadamard_128 = exllamav3_ext.had_r_128
+        except ImportError:
+            from b12x.gemm.trellis_linear._hadamard import run_trellis_hadamard_128
+
+            hadamard_128 = run_trellis_hadamard_128
     elif not callable(hadamard_128):
         hadamard_128 = getattr(hadamard_128, "had_r_128", None)
     if not callable(hadamard_128):
@@ -404,7 +404,10 @@ def _run_trellis256_dense_current_device(
         raise ValueError("prepared Trellis launcher metadata differs from the weight")
     tile_n = int(launch.kernel.tile_n)
     n_tiles = size_n // tile_n
-    grid_x = min(int(grid_cap), max(route_blocks * n_tiles, 1))
+    if getattr(launch.kernel, "schedule_whole_tiles", True):
+        grid_x = min(int(grid_cap), max(route_blocks * n_tiles, 1))
+    else:
+        grid_x = max(int(grid_cap), 1)
     if trellis_codebook != "mcg" and execution_lut is None:
         raise ValueError("prepared Trellis decoder is missing its execution LUT")
     stream = current_cuda_stream() if stream is None else stream

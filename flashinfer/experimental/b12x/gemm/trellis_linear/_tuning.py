@@ -42,6 +42,7 @@ class TrellisConfig:
     block_rows: int
     tile_k: int
     tile_n: int
+    split_k: bool = False
 
     @classmethod
     def from_config(cls, payload):
@@ -140,8 +141,11 @@ def validate_config(query, config, device):
         or config.block_rows not in (8, 16, 32, 48, 64)
         or config.tile_k not in (64, 128)
         or config.tile_n not in (64, 128, 256)
+        or type(config.split_k) is not bool
     ):
         raise ValueError("invalid native Trellis launch decision")
+    if config.split_k and query.pair_kind is not None:
+        raise ValueError("compact Trellis pairs require whole-tile execution")
     if query.weight_layout.endswith("_n") and config.tile_n != 256:
         raise ValueError("N-axis Trellis pairs require a complete 256-column tile")
     threads = config.tile_n * config.tile_k // 64
@@ -170,6 +174,31 @@ def default_config(query, device):
 
     if device is None:
         raise ValueError("Trellis launch selection requires the device SM count")
+    if query.pair_kind is None and query.max_rows <= 32 and query.in_features >= 1024:
+        block_rows = (
+            8 if query.max_rows <= 8 else (16 if query.max_rows <= 16 else 32)
+        )
+        tile_k = 128 if query.in_features % 128 == 0 else 64
+        tile_n = (
+            128
+            if (tile_k == 64 or query.out_features >= 16384)
+            and query.out_features % 128 == 0
+            else 64
+        )
+        candidate = TrellisConfig(
+            backend="cutedsl",
+            block_rows=block_rows,
+            tile_k=tile_k,
+            tile_n=tile_n,
+            split_k=True,
+        )
+        try:
+            validate_config(query, candidate, device)
+            route_blocks = (query.max_rows + block_rows - 1) // block_rows
+            if route_blocks * (query.out_features // tile_n) < 2 * int(device.sm_count):
+                return candidate
+        except ValueError:
+            pass
     block_rows, (tile_k, tile_n) = _trellis256_dense_launch_geometry(
         size_m=query.max_rows,
         size_k=query.in_features,
@@ -179,7 +208,11 @@ def default_config(query, device):
     if query.rate_axis == "n":
         tile_n = 256
     return TrellisConfig(
-        backend="cutedsl", block_rows=block_rows, tile_k=tile_k, tile_n=tile_n
+        backend="cutedsl",
+        block_rows=block_rows,
+        tile_k=tile_k,
+        tile_n=tile_n,
+        split_k=False,
     )
 
 
@@ -202,7 +235,9 @@ def _tuning_parameters(query, device):
     return ParameterSpace.create(
         TUNING.knobs,
         values={
+            "tile_k": (64, 128),
             "tile_n": (256,) if query.weight_layout.endswith("_n") else (64, 128, 256),
+            "split_k": (False,) if query.pair_kind is not None else (False, True),
         },
         autotune_effort=query.autotune_effort,
     )
@@ -211,7 +246,7 @@ def _tuning_parameters(query, device):
 TUNING = TuningContract(
     component_id="gemm.trellis_linear",
     query_schema_version=23,
-    config_schema_version=22,
+    config_schema_version=23,
     semantic_version=1,
     query_fields=frozenset(field.name for field in fields(TrellisQuery)),
     config_fields=frozenset(field.name for field in fields(TrellisConfig)),
@@ -231,6 +266,7 @@ TUNING = TuningContract(
         ),
         Knob(name="tile_k", values=(64, 128), binding=ParameterBinding.COMPILE),
         Knob(name="tile_n", values=(64, 128, 256), binding=ParameterBinding.COMPILE),
+        Knob(name="split_k", values=(False, True), binding=ParameterBinding.COMPILE),
     ),
     parameters=_tuning_parameters,
 )

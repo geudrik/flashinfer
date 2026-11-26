@@ -60,6 +60,7 @@ def compile_w4a16_gemm(
     trellis_pair_kind: str | None = None,
     trellis_rate_axis: str | None = None,
     dense_route_fast_path: bool = False,
+    split_k: bool | None = None,
 ) -> W4A16GemmCompileResult:
     scale_format = _normalize_scale_format(scale_format)
     cutlass_dtype = _cutlass_element_dtype(element_dtype)
@@ -67,6 +68,9 @@ def compile_w4a16_gemm(
         device = int(torch.cuda.current_device())
     else:
         device = None
+    whole_tiles = (
+        weight_layout == "trellis_t256" if split_k is None else not bool(split_k)
+    )
     kernel = W4A16GemmKernel(
         size_m=size_m,
         size_n=size_n,
@@ -87,7 +91,8 @@ def compile_w4a16_gemm(
         trellis_pair_kind=trellis_pair_kind,
         trellis_rate_axis=trellis_rate_axis,
         dense_route_fast_path=bool(dense_route_fast_path),
-        schedule_whole_tiles=weight_layout == "trellis_t256",
+        schedule_whole_tiles=whole_tiles,
+        force_small_m_splitk=bool(split_k),
     )
     compile_key = ("w4a16_gemm", kernel.__cache_key__)
     cache_key = (device, compile_key)
@@ -216,6 +221,7 @@ def compile_w4a16_gemm(
         trellis_codebook=str(trellis_codebook).lower(),
         trellis_pair_kind=trellis_pair_kind,
         trellis_rate_axis=trellis_rate_axis,
+        schedule_whole_tiles=whole_tiles,
     )
     attach_programs(result, compiled)
     _CACHE[cache_key] = result

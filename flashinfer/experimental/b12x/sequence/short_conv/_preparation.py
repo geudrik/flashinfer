@@ -308,7 +308,9 @@ class PreparedShortConv:
                 raise ValueError(
                     f"short convolution {name} device/alignment differs from preparation"
                 )
-        if tensors[0].stride() != (self.query.input_row_stride, 1):
+        if tensors[0].stride(1) != 1 or (
+            tensors[0].shape[0] > 1 and tensors[0].stride(0) != self.query.input_row_stride
+        ):
             raise ValueError("short convolution input strides differ from preparation")
         if tuple(tensors[9].stride()) != self.query.state_strides:
             raise ValueError(

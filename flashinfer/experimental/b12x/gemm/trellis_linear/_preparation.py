@@ -6,6 +6,7 @@ import weakref
 from dataclasses import dataclass, replace
 import torch
 
+from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import scratch_buffer_spec
@@ -86,7 +87,7 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
     element_dtype = "fp16" if query.compute_dtype == "float16" else "bf16"
     route_blocks = (query.max_rows + config.block_rows - 1) // config.block_rows
     with torch.cuda.device(ordinal):
-        return {
+        programs = {
             "gemm": compile_w4a16_gemm(
                 size_m=query.max_rows,
                 size_n=query.out_features,
@@ -107,8 +108,28 @@ def _compile_trellis(query_payload, config_payload, ordinal, sm_count):
                 trellis_pair_kind=query.pair_kind,
                 trellis_rate_axis=query.rate_axis,
                 dense_route_fast_path=True,
+                split_k=config.split_k,
             )
         }
+        if query.transform_mode == "extension":
+            try:
+                import exllamav3_ext as _  # noqa: F401
+            except ImportError:
+                from ._hadamard import compile_trellis_hadamard_128
+
+                programs["had_in"] = compile_trellis_hadamard_128(
+                    in_dtype="float16",
+                    out_dtype="float16",
+                    has_left_scale=True,
+                    has_right_scale=False,
+                )
+                programs["had_out"] = compile_trellis_hadamard_128(
+                    in_dtype="float16",
+                    out_dtype="float16",
+                    has_left_scale=False,
+                    has_right_scale=True,
+                )
+        return programs
 
 
 def _c_tmp_elements(query: TrellisQuery, config: TrellisConfig, sm_count: int) -> int:
@@ -369,15 +390,37 @@ def plan(
             if query.codebook == "mcg"
             else _trellis256_execution_lut(resolved_device, query.codebook)
         )
-        return _TrellisExecutionState(
-            query=query,
-            weight=weight,
-            device=resolved_device,
-            launch=launch,
-            execution_lut=lut,
-            hadamard_128=_resolve_exl3_hadamard_128(hadamard_128),
-            grid_cap=device.identity.sm_count * int(programs["gemm"].blocks_per_sm),
-            c_tmp_owner=c_tmp_owner,
+        if "had_in" in programs and "had_out" in programs:
+            from ._hadamard import run_trellis_hadamard_128
+
+            had_in = programs["had_in"]
+            had_out = programs["had_out"]
+
+            def resolved_hadamard(src, dst, left_scale, right_scale, scale):
+                launcher = had_in if left_scale is not None else had_out
+                return run_trellis_hadamard_128(
+                    src,
+                    dst,
+                    left_scale,
+                    right_scale,
+                    scale,
+                    launcher=launcher,
+                )
+
+        else:
+            resolved_hadamard = _resolve_exl3_hadamard_128(hadamard_128)
+        return attach_programs(
+            _TrellisExecutionState(
+                query=query,
+                weight=weight,
+                device=resolved_device,
+                launch=launch,
+                execution_lut=lut,
+                hadamard_128=resolved_hadamard,
+                grid_cap=device.identity.sm_count * int(programs["gemm"].blocks_per_sm),
+                c_tmp_owner=c_tmp_owner,
+            ),
+            *programs.values(),
         )
 
     return Plan(

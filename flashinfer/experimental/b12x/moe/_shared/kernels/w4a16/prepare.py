@@ -2102,7 +2102,7 @@ def prepare_trellis256_dense_weight(
         global_scale=torch.ones(1, dtype=torch.float32, device=device),
         workspace=_make_workspace(
             device,
-            max_blocks_per_sm=4,
+            max_blocks_per_sm=8,
             min_elements=out_features // 16,
         ),
         in_features=in_features,

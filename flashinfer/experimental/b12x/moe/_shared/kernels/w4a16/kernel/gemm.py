@@ -153,6 +153,7 @@ class W4A16GemmKernel:
         skip_empty_m_blocks: bool | None = None,
         small_m_occupancy: int | None = None,
         csf_inline_scales: bool = False,
+        force_small_m_splitk: bool = False,
     ):
         if element_dtype not in {"bf16", "fp16"}:
             raise ValueError(f"unsupported element_dtype {element_dtype!r}")
@@ -350,8 +351,10 @@ class W4A16GemmKernel:
         # so decode-heavy small-M phases spread each mn-tile's K range across
         # multiple CTAs (existing tail scheduling plus cross-CTA finalize).
         self.small_m_splitk = (
-            weight_layout in BLOCK_CODECS and moe_block_size == 8
-        ) or _w4a16_small_m_splitk_enabled()
+            bool(force_small_m_splitk)
+            or (weight_layout in BLOCK_CODECS and moe_block_size == 8)
+            or _w4a16_small_m_splitk_enabled()
+        )
         self.weight_layout_trellis256 = weight_layout == "trellis_t256"
         self.weight_layout_block = weight_layout in BLOCK_CODECS
         self.iq2_xxs = weight_layout == "iq2_xxs"
