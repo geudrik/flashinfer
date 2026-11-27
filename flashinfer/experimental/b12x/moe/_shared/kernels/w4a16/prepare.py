@@ -373,10 +373,9 @@ def _nvfp4_compute_scale_factor(
         return 1.0
     max_scalar = 0.0
     for expert in range(int(packed_scales.shape[0])):
-        ws_float = packed_scales[expert].float() * (2**7)
-        nonzero_mask = ws_float > 0
-        if bool(nonzero_mask.any().item()):
-            max_scalar = max(max_scalar, float(ws_float[nonzero_mask].max().item()))
+        m_val = float(packed_scales[expert].float().max().item()) * (2**7)
+        if m_val > max_scalar:
+            max_scalar = m_val
     if max_scalar > 0.0 and max_scalar < 448 * (2**7):
         return float(2 ** math.floor(math.log2((448 * (2**7)) / max_scalar)))
     return 1.0
