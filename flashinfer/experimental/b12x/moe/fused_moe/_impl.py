@@ -13263,6 +13263,14 @@ def _launch_compact_micro_flat(
                     raise RuntimeError(
                         "compiled split full-rotation trellis micro MoE kernel cannot launch"
                     )
+                if volatile_launch_state and phase == 1 and n % 128 == 0:
+                    base_fc1_tasks = m * num_topk * (n // 128)
+                    if grid_x > base_fc1_tasks:
+                        fc2_n_chunks = (n // 2 + 127) // 128
+                        tail_start = m * fc2_n_chunks * 128 * num_topk
+                        tail_end = tail_start + base_fc1_tasks * 257
+                        if tail_end <= micro_intermediate.numel():
+                            micro_intermediate.reshape(-1)[tail_start:tail_end].zero_()
                 micro_cls.launch(
                     compiled,
                     x=a,
@@ -13383,6 +13391,20 @@ def _launch_compact_micro_flat(
     if volatile_launch_state:
         barrier_count.zero_()
         barrier_epoch.zero_()
+        if w4a8_trellis and n % 128 == 0:
+            base_fc1_tasks = m * num_topk * (n // 128)
+            mac = _get_impl_mac("micro")
+            max_ctas = (
+                mac
+                if mac is not None
+                else min(get_num_sm(a.device), get_max_active_clusters(1))
+            )
+            if int(max_ctas) // max(1, base_fc1_tasks) > 1:
+                fc2_n_chunks = (n // 2 + 127) // 128
+                tail_start = m * fc2_n_chunks * 128 * num_topk
+                tail_end = tail_start + base_fc1_tasks * 257
+                if tail_end <= micro_intermediate.numel():
+                    micro_intermediate.reshape(-1)[tail_start:tail_end].zero_()
     micro_cls.launch(
         compiled,
         x=a,
