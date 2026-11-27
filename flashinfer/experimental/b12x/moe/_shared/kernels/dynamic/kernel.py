@@ -166,6 +166,8 @@ class MoEDynamicKernelBackend:
         trellis_bits: int | None = None,
         trellis_intermediate_hadamard: bool = False,
         trellis_direct_lut: bool = False,
+        trellis_direct_lut_smem: bool = False,
+        trellis_dual_input_a: bool = False,
     ):
         """Record the dynamic-kernel specialization and reject unsupported recipe
         combinations.
@@ -350,6 +352,14 @@ class MoEDynamicKernelBackend:
             )
         self.trellis_intermediate_hadamard = bool(trellis_intermediate_hadamard)
         self.trellis_direct_lut = bool(trellis_direct_lut) and self.w4a8_trellis
+        self.trellis_direct_lut_smem = (
+            bool(trellis_direct_lut_smem) and self.w4a8_trellis
+        )
+        if trellis_dual_input_a and not self.w4a8_trellis:
+            raise ValueError(
+                "trellis_dual_input_a requires quant_recipe='w4a8_trellis'"
+            )
+        self.trellis_dual_input_a = bool(trellis_dual_input_a)
         self.w4a8_repacked = bool(w4a8_repacked)
         self.w4a8_n64_repacked = bool(w4a8_n64_repacked)
         self.w4a8_n64_tail = bool(w4a8_n64_tail)
@@ -368,7 +378,7 @@ class MoEDynamicKernelBackend:
         )
         self.w4a8_m16_materialized = bool(
             self.w4a8_repacked
-            and self.w4a8_n64_repacked
+            and (self.w4a8_n64_repacked or self.w4a8_trellis)
             and self.materialize_intermediate
             and mma_tiler_mn == (16, 128)
         )
@@ -474,6 +484,12 @@ class MoEDynamicKernelBackend:
                 trellis_direct_lut=(
                     self.trellis_direct_lut and self.w4a8_split_materialized
                 ),
+                trellis_direct_lut_smem=(
+                    self.trellis_direct_lut_smem and self.w4a8_split_materialized
+                ),
+                trellis_dual_input_a=(
+                    self.trellis_dual_input_a and self.w4a8_split_materialized
+                ),
                 # This helper is gated-only and is never launched unless the
                 # split materialized path is active.  Use a valid inert
                 # specialization for non-split activations (notably ReLU2)
@@ -495,6 +511,9 @@ class MoEDynamicKernelBackend:
                 ),
                 trellis_direct_lut=(
                     self.trellis_direct_lut and self.w4a8_split_materialized
+                ),
+                trellis_direct_lut_smem=(
+                    self.trellis_direct_lut_smem and self.w4a8_split_materialized
                 ),
             )
         if self.w4a8_repacked and quant_recipe not in ("w4a8_mx", "w4a8_trellis"):
@@ -550,7 +569,7 @@ class MoEDynamicKernelBackend:
                     quant_recipe == "w4a8_mx"
                     or (
                         quant_recipe == "w4a8_trellis"
-                        and mma_tiler_mn in {(64, 128), (128, 128)}
+                        and mma_tiler_mn in {(16, 128), (64, 128), (128, 128)}
                     )
                 )
                 and mma_tiler_mn in {(16, 128), (32, 128), (64, 128), (128, 128)}
@@ -2416,6 +2435,7 @@ class MoEDynamicKernelBackend:
                     input_global_scale,
                     trellis_lut,
                     trellis_rotations,
+                    Int32(a_input.shape[0]),
                     Int32(a_input.shape[1]) // Int32(128),
                     gate_tile_cnt,
                     Int32(b_w13.shape[0]) // Int32(256),
@@ -3210,7 +3230,9 @@ class MoEDynamicKernelBackend:
                         )
 
                         if token_has_active_route > Int32(0):
-                            if cutlass.const_expr(self.prequantized_input):
+                            if cutlass.const_expr(
+                                self.prequantized_input or self.trellis_dual_input_a
+                            ):
                                 pass
                             elif cutlass.const_expr(self.is_w4a8):
                                 # A token's BF16 row is identical for every routed

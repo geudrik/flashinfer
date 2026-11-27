@@ -2948,8 +2948,28 @@ def _heuristic_moe_decode_config(
         backend = "dynamic"
     elif query.quant_mode == "w4a8_mx":
         if _canonical_moe_policy_source_format(query.source_format) == "b12x_trellis":
+            if query.trellis_dynamic_eligible and query.num_tokens >= 4:
+                return MoeDecodeConfig(
+                    backend="dynamic",
+                    route_planner="internal",
+                    max_active_clusters=None,
+                    dynamic_tile_m=(
+                        16 if query.routed_rows <= 8 * query.num_experts else 64
+                    ),
+                    dynamic_route_mode="grouped",
+                )
             if _w4a8_mx_micro_preferred(query, device):
                 backend = "micro"
+            elif query.trellis_dynamic_eligible:
+                return MoeDecodeConfig(
+                    backend="dynamic",
+                    route_planner="internal",
+                    max_active_clusters=None,
+                    dynamic_tile_m=(
+                        16 if query.routed_rows <= 8 * query.num_experts else 64
+                    ),
+                    dynamic_route_mode="grouped",
+                )
             elif "w4a16" in query.quant_modes:
                 w4a16_query = replace(query, quant_mode="w4a16")
                 return MoeDecodeConfig(
@@ -4186,11 +4206,16 @@ def _plan_core_workspace(
         dynamic_tiles = dynamic_physical_tiles
         dynamic_max_tasks = dynamic_task_capacity
     dynamic_rows_padded = dynamic_tiles * dynamic_tile_m
+    packed_input_rows = (
+        max(dynamic_rows_padded, 2 * max(1, routed_rows // num_topk))
+        if _canonical_moe_policy_source_format(source_format) == "b12x_trellis"
+        else dynamic_rows_padded
+    )
     # NVFP4 scale addressing uses 128-row hardware SF atoms even when the
     # compute tile is M16/M32/M64.  The final partial atom therefore needs
     # physical storage through its full 128-row extent.  W4A8 uses a plain
     # row-major scale plane, for which the extra tail is harmless.
-    dynamic_scale_rows = align_up(dynamic_rows_padded, 128)
+    dynamic_scale_rows = align_up(packed_input_rows, 128)
     # w4a8 and w6a8 both stage one E4M3 byte per activation element; nvfp4
     # packs two FP4 elements per byte.
     packed_input_cols = (
@@ -4201,7 +4226,7 @@ def _plan_core_workspace(
         )
         else k // 2
     )
-    packed_input_shape = (1, dynamic_rows_padded, packed_input_cols)
+    packed_input_shape = (1, packed_input_rows, packed_input_cols)
     packed_input_dtype = torch.uint8
     # Raw routes retain FP32 FC2 partials until fixed-order reduction and BF16 conversion.
     # Weighted token scatter uses the caller output directly; deterministic
@@ -6575,6 +6600,15 @@ def _w4a8_prepared_weight_views(
     w13_sfb = views["w13_sfb"]
     w2_rp = views["w2_rp"]
     w2_sfb = views["w2_sfb"]
+    suh_gate = getattr(prepared, "gate_suh", None)
+    suh_up = getattr(prepared, "up_suh", None)
+    svh = getattr(prepared, "down_svh", None)
+    if suh_gate is not None:
+        suh_gate = suh_gate.contiguous()
+        suh_up = suh_gate if suh_up is None else suh_up.contiguous()
+    if svh is not None:
+        svh = svh.contiguous()
+    codebook = str(getattr(prepared, "trellis_codebook", None) or "")
     return _WeightViews(
         w13=w13_rp,
         down=w2_rp,
@@ -6590,6 +6624,10 @@ def _w4a8_prepared_weight_views(
         down_fp4=w2_rp,
         sfb_w13_mx=w13_sfb,
         sfb_down_mx=w2_sfb,
+        trellis_suh_gate=suh_gate,
+        trellis_suh_up=suh_up,
+        trellis_svh=svh,
+        trellis_codebook=codebook,
     )
 
 
@@ -11499,7 +11537,7 @@ class _DynamicMoEW4A8Launch:
             trellis_lut=(
                 cute.make_tensor(
                     trellis_lut_ptr,
-                    layout=cute.make_layout((4096,), stride=(1,)),
+                    layout=cute.make_layout((196608,), stride=(1,)),
                 )
                 if cutlass.const_expr(trellis_lut_ptr is not None)
                 else None
@@ -11561,6 +11599,7 @@ def _get_dynamic_kernel(
     swiglu_beta: float | None = None,
     trellis_bits: int = 0,
     trellis_intermediate_hadamard: bool = False,
+    trellis_dual_input_a: bool = False,
     planned_tile_m: int | None = None,
     planned_num_tokens: int | None = None,
 ):
@@ -11634,6 +11673,9 @@ def _get_dynamic_kernel(
     if w4a8_n64_repacked:
         materialize_intermediate = True
         share_input_across_experts = True
+    if is_w4a8 and int(trellis_bits) > 0 and trellis_dual_input_a:
+        materialize_intermediate = True
+        share_input_across_experts = True
     # Independently aligned 32-row NVFP4 halves require immutable scales.
     # Default selection preserves the 16-mod-32 NVFP4 and MXFP8 layouts.
     if separate_w13_halves is None:
@@ -11697,6 +11739,7 @@ def _get_dynamic_kernel(
         int(materialized_fc1_cta_budget),
         int(trellis_bits),
         bool(trellis_intermediate_hadamard),
+        *(("trellis_dual_input_a_dsmem",) if trellis_dual_input_a else ()),
         *(("csf_inline_scales",) if csf_inline_scales else ()),
         *(("prequantized_input",) if prequantized_input else ()),
     )
@@ -11764,6 +11807,9 @@ def _get_dynamic_kernel(
         kernel_kwargs["trellis_intermediate_hadamard"] = bool(
             trellis_intermediate_hadamard
         )
+        if trellis_dual_input_a:
+            kernel_kwargs["trellis_dual_input_a"] = True
+            kernel_kwargs["trellis_direct_lut_smem"] = True
     elif is_w4a8:
         kernel_kwargs["quant_recipe"] = quant_mode
         kernel_kwargs["w4a8_repacked"] = bool(w4a8_repacked)
@@ -12125,6 +12171,7 @@ def _launch_dynamic_flat(
     materialized_fc1_cta_budget: int = 2,
     share_input_across_experts: bool,
     prequantized_input: bool = False,
+    trellis_dual_input_a: bool = False,
     deterministic_output: bool,
     raw_routes: bool = False,
     swiglu_limit: float | None,
@@ -12161,11 +12208,16 @@ def _launch_dynamic_flat(
     trellis_intermediate_hadamard = False
     trellis_lut_tensor = None
     if w4a8_trellis:
-        from b12x.moe._shared.kernels.w4a16.kernel.config import (
-            _trellis256_execution_lut,
-        )
+        if trellis_dual_input_a:
+            from b12x._lib.quant.lut_e4m3 import lut_e4m3_direct_table
 
-        trellis_lut_tensor = _trellis256_execution_lut(a.device, LUT_E4M3)
+            trellis_lut_tensor = lut_e4m3_direct_table(a.device)
+        else:
+            from b12x.moe._shared.kernels.w4a16.kernel.config import (
+                _trellis256_execution_lut,
+            )
+
+            trellis_lut_tensor = _trellis256_execution_lut(a.device, LUT_E4M3)
         payload_u32 = w13_rp.numel() * w13_rp.element_size() // 4
         window_words = 2 * E * (k // 16) * (n // 16) * 8
         trellis_bits = payload_u32 // window_words
@@ -12252,7 +12304,13 @@ def _launch_dynamic_flat(
             default=external_route_plan_requested,
         )
     )
-    materialize_intermediate = materialize_intermediate or w4a8_n64_repacked
+    materialize_intermediate = (
+        materialize_intermediate
+        or w4a8_n64_repacked
+        or (w4a8_trellis and trellis_dual_input_a)
+    )
+    if w4a8_trellis and trellis_dual_input_a:
+        share_input_across_experts = True
     if materialize_intermediate:
         required_intermediate_bytes = _dynamic_materialized_intermediate_bytes(
             quant_mode=quant_mode,
@@ -12272,7 +12330,7 @@ def _launch_dynamic_flat(
             )
     if not multicta_enabled:
         effective_mac = 1
-    elif w4a8_n64_repacked and selected_tile_m == 16:
+    elif (w4a8_n64_repacked or w4a8_trellis) and selected_tile_m == 16:
         # The compact split-M16 front-end retains one cooperative participant
         # per SM. Its standalone phase kernels launch their own two-wave grids,
         # but those CTAs do not join the front-end's grid-wide barrier.
@@ -12356,6 +12414,7 @@ def _launch_dynamic_flat(
         external_route_plan=external_route_plan,
         share_input_across_experts=share_input_across_experts,
         prequantized_input=prequantized_input,
+        trellis_dual_input_a=trellis_dual_input_a,
         deterministic_output=deterministic_output,
         raw_routes=raw_routes,
         split_fc1_scales=w1_alpha.numel() == 2 * E,
@@ -12495,8 +12554,10 @@ def _launch_dynamic_flat(
 
 _DYNAMIC_TILE_M_POLICY_CODES = {16: 0, 32: 1, 64: 2, 128: 3}
 _DYNAMIC_POLICY_TILE_MS = tuple(_DYNAMIC_TILE_M_POLICY_CODES)
-# Bits 10..61 encode the cluster limit; bit 62 selects FC1 budget three.
+# Bits 10..59 encode the cluster limit; bit 60 selects dual-input trellis A;
+# bit 61 selects prequantized input; bit 62 selects FC1 budget three.
 # The signed high bit selects unweighted route output storage.
+_DYNAMIC_TRELLIS_DUAL_INPUT_BIT = 1 << 60
 _DYNAMIC_PREQUANTIZED_INPUT_BIT = 1 << 61
 _DYNAMIC_FC1_BUDGET3_BIT = 1 << 62
 _DYNAMIC_RAW_ROUTES_BIT = 1 << 63
@@ -12516,6 +12577,7 @@ def _encode_dynamic_launch_policy(
     materialized_fc1_cta_budget: int = 2,
     swiglu_clamp_after_silu: bool = False,
     prequantized_input: bool = False,
+    trellis_dual_input_a: bool = False,
 ) -> int:
     try:
         tile_code = _DYNAMIC_TILE_M_POLICY_CODES[int(planned_tile_m)]
@@ -12525,7 +12587,7 @@ def _encode_dynamic_launch_policy(
         ) from exc
     if policy_max_active_clusters < -1:
         raise ValueError("policy_max_active_clusters must be -1 or nonnegative")
-    if policy_max_active_clusters > (1 << 51) - 2:
+    if policy_max_active_clusters > (1 << 50) - 2:
         raise ValueError("policy_max_active_clusters exceeds the launch policy field")
     if type(
         materialized_fc1_cta_budget
@@ -12544,6 +12606,7 @@ def _encode_dynamic_launch_policy(
         | (int(bool(swiglu_clamp_after_silu)) << 8)
         | (int(bool(csf_inline_scales)) << 9)
         | ((int(policy_max_active_clusters) + 1) << 10)
+        | (_DYNAMIC_TRELLIS_DUAL_INPUT_BIT if trellis_dual_input_a else 0)
         | (_DYNAMIC_PREQUANTIZED_INPUT_BIT if prequantized_input else 0)
         | (_DYNAMIC_FC1_BUDGET3_BIT if materialized_fc1_cta_budget == 3 else 0)
     )
@@ -12561,7 +12624,7 @@ def _decode_dynamic_launch_policy(
         bool(value & 32),
         bool(value & 64),
         4 if value & 128 else None,
-        ((value & (_DYNAMIC_PREQUANTIZED_INPUT_BIT - 1)) >> 10) - 1,
+        ((value & (_DYNAMIC_TRELLIS_DUAL_INPUT_BIT - 1)) >> 10) - 1,
     )
 
 
@@ -12675,6 +12738,7 @@ def _tp_moe_dynamic_launch_op(
     ) = _decode_dynamic_launch_policy(launch_policy)
     swiglu_clamp_after_silu = bool(launch_policy & 256)
     prequantized_input = bool(launch_policy & _DYNAMIC_PREQUANTIZED_INPUT_BIT)
+    trellis_dual_input_a = bool(launch_policy & _DYNAMIC_TRELLIS_DUAL_INPUT_BIT)
     _launch_dynamic_flat(
         packed_a_view=packed_a_view,
         packed_a_flat=packed_a_flat,
@@ -12743,6 +12807,7 @@ def _tp_moe_dynamic_launch_op(
         mma_warps=mma_warps,
         share_input_across_experts=share_input_across_experts,
         prequantized_input=prequantized_input,
+        trellis_dual_input_a=trellis_dual_input_a,
         deterministic_output=deterministic_output,
         swiglu_limit=swiglu_limit,
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
@@ -12857,6 +12922,7 @@ def _launch_dynamic(
     share_input_across_experts: bool = False,
     prequantized_input: bool = False,
     prequantized_scales: torch.Tensor | None = None,
+    trellis_dual_input_a: bool = False,
     deterministic_output: bool = False,
     raw_routes: bool = False,
     swiglu_limit: float | None = None,
@@ -12885,6 +12951,7 @@ def _launch_dynamic(
         materialized_fc1_cta_budget=materialized_fc1_cta_budget,
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
         prequantized_input=prequantized_input,
+        trellis_dual_input_a=trellis_dual_input_a,
     )
     if raw_routes:
         launch_policy -= _DYNAMIC_RAW_ROUTES_BIT
@@ -14607,6 +14674,34 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 "the W4A8-MX weight plan did not materialize its required "
                 "QMMA representation"
             )
+        dynamic_trellis_dual_input = bool(
+            quant_mode == "w4a8_mx"
+            and getattr(prepared_payload, "weight_layout", None) == "trellis_t256"
+            and wv.trellis_suh_gate is not None
+        )
+        if dynamic_trellis_dual_input:
+            if wv.trellis_suh_up is None or wv.trellis_svh is None:
+                raise RuntimeError(
+                    "full-rotation w4a8 dynamic trellis requires gate_suh, up_suh, and down_svh"
+                )
+            if wv.trellis_suh_gate.numel() != k or wv.trellis_svh.numel() != k:
+                raise RuntimeError(
+                    "dynamic w4a8 trellis currently requires broadcast input/output scales"
+                )
+            from b12x.moe._shared.kernels.w4a8_trellis_rotation import (
+                launch_trellis_dual_input_quant,
+                launch_trellis_output_hadamard_svh,
+            )
+
+            launch_trellis_dual_input_quant(
+                a,
+                wv.trellis_suh_gate,
+                wv.trellis_suh_up,
+                s.packed_a_flat,
+                s.scale_flat,
+                m,
+                k,
+            )
         _launch_dynamic(
             workspace=s,
             weights=wv,
@@ -14649,8 +14744,10 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             dynamic_route_mode=decode_config.dynamic_route_mode or "",
             prequantized_input=prequantized_input,
             prequantized_scales=binding.a_scales,
+            trellis_dual_input_a=dynamic_trellis_dual_input,
             share_input_across_experts=(
-                (quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
+                dynamic_trellis_dual_input
+                or (quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
                 or (
                     dynamic_w4a8_prepared is not None
                     and _env_flag(
@@ -14660,6 +14757,13 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 )
             ),
         )
+        if dynamic_trellis_dual_input:
+            launch_trellis_output_hadamard_svh(
+                scatter_output,
+                wv.trellis_svh,
+                m,
+                k,
+            )
         if raw_routes:
             _launch_raw_route_sum(
                 s.route_output,

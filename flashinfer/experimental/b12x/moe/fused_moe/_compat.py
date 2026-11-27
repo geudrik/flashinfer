@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from b12x.preparation import detect_device
 from . import _impl
-from ._preparation import _codec_scalar, _control_snapshot
+from ._preparation import _codec_scalar, _control_snapshot, _trellis_dynamic_eligible
 from ._tuning import MoeDecodeConfig, MoeDecodeQuery, TUNING
 
 
@@ -62,6 +62,12 @@ class Caps(_impl.TPMoEScratchCaps):
                 fast_math=self.w4a16_fast_math,
                 numerical_recipe=None,
                 controls=_control_snapshot(),
+                trellis_dynamic_eligible=_trellis_dynamic_eligible(
+                    weight,
+                    deterministic_output=self.deterministic_output,
+                    output_layout=self.output_layout,
+                    prequantized_input=self.prequantized_input,
+                ),
             )
             configured = TUNING.configure(
                 query, device=detect_device(self.device).identity, search=False

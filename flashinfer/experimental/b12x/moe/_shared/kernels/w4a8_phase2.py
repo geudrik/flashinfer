@@ -74,6 +74,7 @@ class W4A8MaterializedPhase2Kernel:
         deterministic_output: bool = False,
         trellis_bits: int | None = None,
         trellis_direct_lut: bool = False,
+        trellis_direct_lut_smem: bool = False,
         n64_repacked: bool = False,
         n64_tail: bool = False,
         direct_routes: bool = False,
@@ -100,6 +101,11 @@ class W4A8MaterializedPhase2Kernel:
                 "materialized phase 2 source_tile_m must be 16, 64, or 128, "
                 f"got {source_tile_m}"
             )
+        if trellis_bits is not None and trellis_bits not in (2, 3, 4):
+            raise ValueError(f"trellis_bits must be 2, 3, or 4, got {trellis_bits!r}")
+        self.w4a8_trellis = trellis_bits is not None
+        self.transpose_direct = self.direct_routes and not self.w4a8_trellis
+        self.trellis_bits = 0 if trellis_bits is None else int(trellis_bits)
         self.tile_m = 16 if source_tile_m in (1, 16) else type(self).tile_m
         self.tile_n = type(self).tile_n
         self.stages = 2
@@ -110,10 +116,14 @@ class W4A8MaterializedPhase2Kernel:
         self.a_stage_bytes = self.a_payload_bytes + self.a_scale_bytes
         self.a_storage_bytes = self.stages * self.a_stage_bytes
         self.b_storage_offset = ((self.a_storage_bytes + 1023) // 1024) * 1024
-        self.b_stage_bytes = self.tile_n * self.tile_k // 2
+        self.b_stage_bytes = (
+            2048 * self.trellis_bits
+            if self.w4a8_trellis
+            else self.tile_n * self.tile_k // 2
+        )
         self.b_storage_bytes = self.stages * self.b_stage_bytes
         self.sfb_storage_offset = self.b_storage_offset + self.b_storage_bytes
-        self.sfb_stage_bytes = (self.tile_n // 8) * 8 * 4
+        self.sfb_stage_bytes = 0 if self.w4a8_trellis else (self.tile_n // 8) * 8 * 4
         self.shared_bytes = self.sfb_storage_offset + self.stages * self.sfb_stage_bytes
         self.shared_words = (self.shared_bytes + 3) // 4
         self.source_tile_m = int(source_tile_m)
@@ -121,18 +131,20 @@ class W4A8MaterializedPhase2Kernel:
             1 if self.direct_routes else self.source_tile_m // self.tile_m
         )
         self.deterministic_output = bool(deterministic_output)
-        if trellis_bits is not None and trellis_bits not in (2, 3, 4):
-            raise ValueError(f"trellis_bits must be 2, 3, or 4, got {trellis_bits!r}")
-        self.w4a8_trellis = trellis_bits is not None
-        self.transpose_direct = self.direct_routes and not self.w4a8_trellis
-        self.trellis_bits = 0 if trellis_bits is None else int(trellis_bits)
         # Direct-LUT decode gathers each byte from the rate-indexed 192 KiB
         # global table instead of reading a 4 KiB shared value table; the
         # shared region is then not allocated.
         self.trellis_direct_lut = bool(trellis_direct_lut) and self.w4a8_trellis
+        self.trellis_direct_lut_smem = (
+            bool(trellis_direct_lut_smem) and self.w4a8_trellis and self.fused_groups == 1
+        )
+        if self.trellis_direct_lut_smem:
+            self.trellis_direct_lut = True
         if self.w4a8_trellis:
             self.trellis_lut_offset = self.shared_bytes
-            if not self.trellis_direct_lut:
+            if self.trellis_direct_lut_smem:
+                self.shared_words = (self.shared_bytes + 65536 + 3) // 4
+            elif not self.trellis_direct_lut:
                 self.shared_words = (self.shared_bytes + 4096 + 3) // 4
 
     @property
@@ -167,12 +179,13 @@ class W4A8MaterializedPhase2Kernel:
             or self.fused_topk == 0
             or (self.direct_routes and self.fused_groups == 2 and self.num_warps == 4)
         )
-        grid_z = max_active_clusters * Int32(2)
+        cta_mult = 1 if self.trellis_direct_lut_smem else 2
+        grid_z = max_active_clusters * Int32(cta_mult)
         if cutlass.const_expr(self.direct_routes):
             grid_z = num_pairs * packed_output_tiles * Int32(256 // self.tile_n)
             grid_z = grid_z // Int32(self.fused_topk)
             if max_active_clusters > Int32(0):
-                grid_z = cutlass.min(grid_z, max_active_clusters * Int32(2))
+                grid_z = cutlass.min(grid_z, max_active_clusters * Int32(cta_mult))
         self.kernel(
             intermediate_u32,
             down_rp,
@@ -192,7 +205,7 @@ class W4A8MaterializedPhase2Kernel:
         ).launch(
             grid=(1, 1, grid_z),
             block=[self.threads_per_cta * self.fused_groups, 1, 1],
-            min_blocks_per_mp=2,
+            min_blocks_per_mp=1 if self.trellis_direct_lut_smem else 2,
             stream=stream,
         )
 
@@ -574,7 +587,7 @@ class W4A8MaterializedPhase2Kernel:
         if cutlass.const_expr(self.w4a8_trellis):
             tr_ia, tr_ib, tr_s2 = _w4a8_trellis_lane_geom(lane, self.trellis_bits)
             trellis_lut_addr = Int64(smem_base + Int32(self.trellis_lut_offset))
-            if cutlass.const_expr(self.trellis_direct_lut):
+            if cutlass.const_expr(self.trellis_direct_lut and not self.trellis_direct_lut_smem):
                 trellis_lut_addr = trellis_lut.iterator.toint()
 
         # Keep enough groups in flight to hide global-memory latency while the
@@ -730,7 +743,7 @@ class W4A8MaterializedPhase2Kernel:
                                 tr_s2,
                                 self.trellis_bits,
                                 trellis_lut_addr,
-                                not self.trellis_direct_lut,
+                                (not self.trellis_direct_lut) or self.trellis_direct_lut_smem,
                                 self.trellis_direct_lut,
                             )
                             dn_b0[th * 2] = d_lo0
@@ -1055,7 +1068,24 @@ class W4A8MaterializedPhase2Kernel:
 
         storage = smem.allocate(Storage)
         smem_base = shared_ptr_to_u32(storage.words.data_ptr())
-        if cutlass.const_expr(self.w4a8_trellis and not self.trellis_direct_lut):
+        if cutlass.const_expr(self.w4a8_trellis and self.trellis_direct_lut_smem):
+            trellis_lut_u32 = cute.recast_tensor(trellis_lut, cutlass.Uint32)
+            lut_src_base = Int32((self.trellis_bits - 2) << 14)
+            for lut_it in cutlass.range_constexpr(4096 // self.threads_per_cta):
+                chunk = Int32(lut_it * self.threads_per_cta) + Int32(tidx)
+                cp_async4_shared_global(
+                    smem_base
+                    + Int32(self.trellis_lut_offset)
+                    + (chunk << Int32(4)),
+                    get_ptr_as_int64(
+                        trellis_lut_u32,
+                        Int64(lut_src_base + (chunk << Int32(2))),
+                    ),
+                )
+            cute.arch.cp_async_commit_group()
+            cute.arch.cp_async_wait_group(0)
+            cute.arch.sync_threads()
+        elif cutlass.const_expr(self.w4a8_trellis and not self.trellis_direct_lut):
             trellis_lut_u32 = cute.recast_tensor(trellis_lut, cutlass.Uint32)
             lut_copy_i = Int32(tidx)
             while lut_copy_i < Int32(1024):

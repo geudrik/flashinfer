@@ -689,3 +689,128 @@ def test_exlr8_v2_round_trip_and_numerical_equivalence(tmp_path: pathlib.Path) -
     vocab = load_exlr8_vocab(tmp_path)
     assert torch.equal(vocab["model.embed_tokens.weight"], ref["embed_tokens"])
     assert "model.norm.weight" in vocab
+
+
+def test_trellis_dynamic_dual_input_eligibility_and_tuning_policy() -> None:
+    from b12x.moe.fused_moe._preparation import _trellis_dynamic_eligible
+    from b12x.moe.fused_moe._tuning import (
+        MoeDecodeConfig,
+        MoeDecodeQuery,
+        TUNING,
+        _default_config,
+    )
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    exl3_source, _ = trellis_from_exl3(
+        _layer(first=0, slots=16, experts=8, bits=3, per_expert=False, hadamard=False)
+    )
+    exl3_plan = fused_moe.plan_weights(
+        source=exl3_source,
+        activation=fused_moe.ActivationSpec(
+            mode="a8",
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+            rotation_dtype=torch.float16,
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=8, hidden_size=512, intermediate_size=512
+        ),
+    )._impl
+
+    assert _trellis_dynamic_eligible(
+        exl3_plan,
+        deterministic_output=False,
+        output_layout="tokens",
+        prequantized_input=False,
+    )
+    assert not _trellis_dynamic_eligible(
+        exl3_plan,
+        deterministic_output=True,
+        output_layout="tokens",
+        prequantized_input=False,
+    )
+    assert not _trellis_dynamic_eligible(
+        exl3_plan,
+        deterministic_output=False,
+        output_layout="routes",
+        prequantized_input=False,
+    )
+
+    per_expert_source, _ = trellis_from_exl3(
+        _layer(first=0, slots=16, experts=8, bits=3, per_expert=True, hadamard=False)
+    )
+    per_expert_plan = fused_moe.plan_weights(
+        source=per_expert_source,
+        activation=fused_moe.ActivationSpec(
+            mode="a8",
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+            rotation_dtype=torch.float16,
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=8, hidden_size=512, intermediate_size=512
+        ),
+    )._impl
+    assert not _trellis_dynamic_eligible(
+        per_expert_plan,
+        deterministic_output=False,
+        output_layout="tokens",
+        prequantized_input=False,
+    )
+
+    dev = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 0),
+        sm_count=188,
+        product_name="test-sm120",
+    )
+
+    def _query(num_tokens: int, *, eligible: bool) -> MoeDecodeQuery:
+        return MoeDecodeQuery(
+            quant_mode="multi",
+            quant_modes=("w4a16", "w4a8_mx"),
+            source_format="b12x_trellis",
+            activation="silu",
+            io_dtype="bfloat16",
+            num_experts=256,
+            hidden_size=6144,
+            intermediate_size=512,
+            top_k=8,
+            num_tokens=num_tokens,
+            routed_rows=num_tokens * 8,
+            route_num_experts=None,
+            route_logits_dtype=None,
+            apply_router_weight_on_input=False,
+            collect_activation_amax=False,
+            deterministic_output=False,
+            swiglu_limit=None,
+            swiglu_alpha=None,
+            swiglu_beta=None,
+            w13_layout="w13",
+            weight_layouts=("trellis_t256",),
+            w4a16_weight_layout=None,
+            w4a16_scale_format=None,
+            w4a16_block_size_m=None,
+            fast_math=True,
+            numerical_recipe=None,
+            controls=FrozenMapping(),
+            trellis_dynamic_eligible=eligible,
+        )
+
+    assert _default_config(_query(1, eligible=True), dev).backend == "micro"
+    assert _default_config(_query(3, eligible=True), dev).backend == "micro"
+    for tokens, expected_tile in ((4, 16), (10, 16), (40, 16), (256, 16), (512, 64)):
+        cfg = _default_config(_query(tokens, eligible=True), dev)
+        assert cfg.backend == "dynamic"
+        assert cfg.dynamic_tile_m == expected_tile
+        assert cfg.dynamic_route_mode == "grouped"
+
+    dyn_cfg = MoeDecodeConfig(
+        "dynamic", "internal", None, dynamic_tile_m=16, dynamic_route_mode="grouped"
+    )
+    assert (
+        TUNING.materialize(_query(40, eligible=True), dev, dyn_cfg.to_dict()).backend
+        == "dynamic"
+    )
+    with pytest.raises(ValueError, match="trellis dynamic MoE"):
+        TUNING.materialize(_query(40, eligible=False), dev, dyn_cfg.to_dict())

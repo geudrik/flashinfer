@@ -273,7 +273,8 @@ def _w4a8_trellis_decode_both(
             win_b,
             lut_addr,
             int(bits),
-            rate_indexed=True,
+            rate_indexed=not bool(lut_in_smem),
+            in_shared=bool(lut_in_smem),
         )
     else:
         lo, hi = packed_decode_lut_e4m3_to_e4m3x8(

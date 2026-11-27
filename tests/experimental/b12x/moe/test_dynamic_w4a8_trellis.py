@@ -560,3 +560,164 @@ def test_dynamic_trellis_direct_table_matches_value_table(
         got_direct.reshape(1, -1), want.reshape(1, -1)
     ).item()
     assert cosine > 0.995, cosine
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("m", [1, 5, 40])
+def test_trellis_broadcast_rotation_kernels_match_reference(m: int) -> None:
+    from b12x.moe._shared.kernels.w4a8_trellis_decode import _W4A8_TRELLIS_A_K32_PERM
+    from b12x.moe._shared.kernels.w4a8_trellis_rotation import (
+        launch_trellis_dual_input_quant,
+        launch_trellis_output_hadamard_svh,
+    )
+
+    device = torch.device("cuda")
+    k = 512
+    h = _h128(device)
+    perm = torch.tensor(_W4A8_TRELLIS_A_K32_PERM, device=device, dtype=torch.long)
+
+    torch.manual_seed(20261127 + m)
+    x = (torch.randn(m, k, device=device) * 0.5).to(torch.bfloat16)
+    gate_suh = (torch.randn(k, device=device) * 0.8 + 0.2).to(torch.float16)
+    up_suh = (torch.randn(k, device=device) * 0.8 - 0.3).to(torch.float16)
+    down_svh = (torch.randn(k, device=device) * 0.8 + 0.1).to(torch.float16)
+
+    packed = torch.full((2 * m, k), 0xA5, dtype=torch.uint8, device=device)
+    scales = torch.full((2 * m, k // 32), 0xA5, dtype=torch.uint8, device=device)
+    launch_trellis_dual_input_quant(x, gate_suh, up_suh, packed, scales, m, k)
+    torch.cuda.synchronize()
+
+    for slot, suh in ((0, gate_suh), (1, up_suh)):
+        xh = x.float().to(torch.float16).float()
+        xs = (xh * suh.float()).to(torch.float16).float()
+        rot32 = (xs.reshape(m, k // 128, 128) @ h.T).reshape(m, k // 32, 32)
+        q = packed[slot * m : (slot + 1) * m].view(torch.float8_e4m3fn).reshape(
+            m, k // 32, 32
+        ).float()
+        s = torch.pow(
+            2.0, scales[slot * m : (slot + 1) * m].float() - 127.0
+        ).unsqueeze(-1)
+        got_deq = q * s
+        want_perm = rot32[:, :, perm]
+        cos = torch.nn.functional.cosine_similarity(
+            got_deq.reshape(-1), want_perm.reshape(-1), dim=0
+        ).item()
+        rel = (got_deq - want_perm).norm().item() / (want_perm.norm().item() + 1e-12)
+        assert cos > 0.998 and rel < 0.05
+
+    y = (torch.randn(m, k, device=device) * 0.5).to(torch.bfloat16)
+    want_y = (
+        (y.float().reshape(m, k // 128, 128) @ h.T).reshape(m, k) * down_svh.float()
+    ).to(torch.bfloat16)
+    got_y = y.clone()
+    launch_trellis_output_hadamard_svh(got_y, down_svh, m, k)
+    torch.cuda.synchronize()
+    assert torch.allclose(got_y.float(), want_y.float(), rtol=0.0, atol=2e-2)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("tile_m,m", [(16, 10), (64, 40)])
+def test_dynamic_trellis_dual_input_matches_w4a16_with_dirty_scratch_and_graph(
+    tile_m: int, m: int
+) -> None:
+    from b12x.moe import fused_moe as moe
+    from b12x.moe.checkpoints.exl3 import trellis_from_exl3
+    from b12x.moe.fused_moe._tuning import MoeDecodeConfig
+    from tests.experimental.b12x.moe.test_trellis_adapter import _layer
+
+    device = torch.device("cuda")
+    source, source_weights = trellis_from_exl3(
+        _layer(first=0, slots=8, experts=16, bits=3, per_expert=False, hadamard=False)
+    )
+    wplan = moe.plan_weights(
+        source=source,
+        activation=moe.ActivationSpec(
+            mode="a8",
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+            rotation_dtype=torch.float16,
+        ),
+        geometry=moe.MoEGeometry(
+            num_experts=16, hidden_size=512, intermediate_size=256
+        ),
+    )
+    experts = moe.prepare_weights(plan=wplan, weights=source_weights, device=device)
+    impl_wplan = experts._impl.plan
+
+    torch.manual_seed(20261127 + tile_m + m)
+    x = (torch.randn(m, 512, device=device) * 0.1).to(torch.bfloat16)
+    logits = torch.randn(m, 16, device=device)
+    topv, topi = torch.topk(logits, 4, dim=-1)
+    topw = torch.softmax(topv, dim=-1).float()
+    topi = topi.to(torch.int32).contiguous()
+
+    def _run(cfg: MoeDecodeConfig, *, use_graph: bool) -> torch.Tensor:
+        qmode = "w4a16" if cfg.backend == "w4a16" else "w4a8_mx"
+        caps = moe.Caps(
+            max_tokens=m,
+            num_topk=4,
+            device=device,
+            weight_plan=impl_wplan,
+            quant_mode=qmode,
+            decode_config=cfg,
+            deterministic_output=False,
+        )
+        p = moe.plan(caps)
+        specs = p.scratch_specs() if callable(p.scratch_specs) else p.scratch_specs
+        scratch = (
+            {k: torch.empty(s.shape, dtype=s.dtype, device=device) for k, s in specs.items()}
+            if isinstance(specs, dict)
+            else tuple(torch.empty(s.shape, dtype=s.dtype, device=device) for s in specs)
+        )
+        for buf in (scratch.values() if isinstance(scratch, dict) else scratch):
+            buf.view(torch.uint8).fill_(0xFF)
+        out = torch.empty_like(x)
+        binding = moe.bind(
+            p,
+            scratch=scratch,
+            a=x,
+            experts=experts._impl,
+            topk_weights=topw,
+            topk_ids=topi,
+            output=out,
+        )
+        if not use_graph:
+            moe.run(binding=binding)
+            torch.cuda.synchronize()
+            return out.clone()
+        moe.run(binding=binding)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            moe.run(binding=binding)
+        for buf in (scratch.values() if isinstance(scratch, dict) else scratch):
+            buf.view(torch.uint8).fill_(0xFF)
+        out.fill_(float("nan"))
+        g.replay()
+        torch.cuda.synchronize()
+        return out.clone()
+
+    ref_a16 = _run(
+        MoeDecodeConfig("w4a16", "internal", None, w4a16_route_mode="packed"),
+        use_graph=False,
+    )
+    dyn_cfg = MoeDecodeConfig(
+        "dynamic",
+        "internal",
+        None,
+        dynamic_tile_m=tile_m,
+        dynamic_route_mode="grouped",
+    )
+    got_eager = _run(dyn_cfg, use_graph=False)
+    got_graph = _run(dyn_cfg, use_graph=True)
+
+    assert torch.isfinite(got_eager).all()
+    assert torch.isfinite(got_graph).all()
+    cos = torch.nn.functional.cosine_similarity(
+        got_graph.float().reshape(-1), ref_a16.float().reshape(-1), dim=0
+    ).item()
+    rel = (got_graph.float() - ref_a16.float()).norm().item() / (
+        ref_a16.float().norm().item() + 1e-12
+    )
+    assert cos > 0.995 and rel < 0.08, (cos, rel)
+    assert torch.allclose(got_graph.float(), got_eager.float(), rtol=0.0, atol=1e-2)

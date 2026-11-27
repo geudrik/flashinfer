@@ -2441,6 +2441,7 @@ def test_grouped_fc1_live_rows_preserve_scaled_scalar_projection(n):
     )
     args = (
         *(from_dlpack(t, assumed_align=16) for t in owners),
+        cutlass.Int32(rows),
         cutlass.Int32(_K // 128),
         cutlass.Int32(tiles),
         cutlass.Int32(2 * n // 256),

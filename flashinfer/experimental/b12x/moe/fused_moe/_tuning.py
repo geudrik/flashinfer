@@ -59,6 +59,7 @@ class MoeDecodeQuery:
     a4_prefill: bool | None = None
     autotune_effort: str = "default"
     prequantized_input: bool = False
+    trellis_dynamic_eligible: bool = False
 
     def to_dict(self) -> dict[str, object]:
         d = {
@@ -99,6 +100,8 @@ class MoeDecodeQuery:
         }
         if self.prequantized_input:
             d["prequantized_input"] = True
+        if self.trellis_dynamic_eligible:
+            d["trellis_dynamic_eligible"] = True
         return d
 
 
@@ -392,6 +395,8 @@ def _validate_query(query: MoeDecodeQuery, _device: DeviceIdentity | None) -> No
         raise TypeError("shared_input_scales must be boolean")
     if type(query.csf_inline_scales) is not bool:
         raise TypeError("csf_inline_scales must be boolean")
+    if type(query.trellis_dynamic_eligible) is not bool:
+        raise TypeError("trellis_dynamic_eligible must be boolean")
     if not query.weight_layouts:
         raise ValueError("MoE query requires declared weight layouts")
 
@@ -882,6 +887,23 @@ def _default_config(
     return config
 
 
+def _trellis_dynamic_config_valid(
+    query: MoeDecodeQuery, config: MoeDecodeConfig
+) -> bool:
+    return bool(
+        query.trellis_dynamic_eligible
+        and config.dynamic_tile_m in {16, 64, 128}
+        and config.dynamic_route_mode == "grouped"
+        and config.route_planner == "internal"
+        and config.max_active_clusters is None
+        and config.dynamic_mma_warps is None
+        and config.materialized_fc1_cta_budget == 2
+        and not config.csf_inline_scales
+        and not config.nvfp4_share_input
+        and not config.nvfp4_materialize_intermediate
+    )
+
+
 def _materialize_tuning(query, device, choice):
     """Apply the same concrete route eligibility used by production resolution."""
     from ._impl import (
@@ -927,7 +949,11 @@ def _materialize_tuning(query, device, choice):
         raise ValueError("micro MoE does not support this concrete query")
     if config.backend == "dynamic":
         if effective_query.source_format in {"b12x_trellis", "exl3"}:
-            raise ValueError("trellis MoE does not support the dynamic backend")
+            if not _trellis_dynamic_config_valid(effective_query, config):
+                raise ValueError(
+                    "trellis dynamic MoE requires broadcast-scale uniform lut_e4m3 "
+                    "with grouped M16/M64/M128 split materialization"
+                )
         if (
             effective_query.quant_mode in {"w6a8_mx", "w8a8_mx"}
             and config.dynamic_tile_m != 128

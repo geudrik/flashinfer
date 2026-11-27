@@ -265,6 +265,12 @@ def _query(
         a4_prefill=invocation.get("a4_prefill"),
         autotune_effort=capture_autotune_effort().value,
         prequantized_input=capacity.input_format == "mxfp8",
+        trellis_dynamic_eligible=_trellis_dynamic_eligible(
+            plan,
+            deterministic_output=deterministic_output,
+            output_layout=capacity.output_layout,
+            prequantized_input=capacity.input_format == "mxfp8",
+        ),
     )
 
 
@@ -306,6 +312,33 @@ def _program_query_payload(query: MoeDecodeQuery) -> dict[str, object]:
     payload = query.to_dict()
     payload.pop("autotune_effort")
     return payload
+
+
+def _trellis_dynamic_eligible(
+    weight_plan,
+    *,
+    deterministic_output: bool | None,
+    output_layout: str,
+    prequantized_input: bool = False,
+) -> bool:
+    """Whether broadcast-scale uniform lut_e4m3 trellis weights can run the dynamic W4A8 path."""
+    return bool(
+        weight_plan.source_format == "b12x_trellis"
+        and "w4a8_mx" in weight_plan.quant_modes
+        and weight_plan.trellis_broadcast_suh
+        and weight_plan.trellis_broadcast_svh
+        and weight_plan.trellis_codebook == "lut_e4m3"
+        and not weight_plan.intermediate_hadamard
+        and weight_plan.trellis_bits in (2, 3, 4)
+        and weight_plan.fc2_trellis_bits in (None, weight_plan.trellis_bits)
+        and weight_plan.activation in {"silu", "situ"}
+        and weight_plan.io_dtype == "bfloat16"
+        and weight_plan.hidden_size % 256 == 0
+        and weight_plan.intermediate_size % 128 == 0
+        and not deterministic_output
+        and output_layout != "routes"
+        and not prequantized_input
+    )
 
 
 def _decode_query(payload) -> MoeDecodeQuery:
@@ -886,6 +919,11 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         )
     )
     share_input = plan.decode_config.nvfp4_share_input
+    w4a8_trellis_dual = bool(
+        prepared_w4a8
+        and caps.weight_plan.source_format == "b12x_trellis"
+        and caps.weight_plan.trellis_full_rotation
+    )
     if prepared_w4a8:
         dense = _impl._w4a8_dynamic_dense_candidate(
             quant_mode=quant_mode,
@@ -906,9 +944,13 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
             deterministic_output=plan.deterministic_output,
             planned_tile_m=tile_m,
         )
-        share_input = _impl._env_flag(
-            _impl._DYNAMIC_W4A8_SHARE_INPUT_ENV,
-            default=dense or decode,
+        share_input = (
+            True
+            if w4a8_trellis_dual
+            else _impl._env_flag(
+                _impl._DYNAMIC_W4A8_SHARE_INPUT_ENV,
+                default=dense or decode,
+            )
         )
     return {
         "raw_routes": caps.output_layout == "routes",
@@ -919,6 +961,7 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         "external_route_plan": external_route_plan,
         "share_input_across_experts": share_input,
         "prequantized_input": bool(caps.prequantized_input),
+        "trellis_dual_input_a": w4a8_trellis_dual,
         "planned_tile_m": tile_m,
         "mma_warps": plan.decode_config.dynamic_mma_warps,
         "materialized_fc1_cta_budget": plan.decode_config.materialized_fc1_cta_budget,
@@ -1149,11 +1192,24 @@ def _program_carriers(
                 swiglu_beta=plan.swiglu_beta,
                 trellis_bits=caps.weight_plan.trellis_bits or 0,
                 trellis_intermediate_hadamard=caps.weight_plan.intermediate_hadamard,
+                trellis_dual_input_a=dynamic["trellis_dual_input_a"],
                 planned_tile_m=dynamic["planned_tile_m"],
                 mma_warps=dynamic["mma_warps"],
                 materialized_fc1_cta_budget=dynamic["materialized_fc1_cta_budget"],
             )
             launches.append(launch)
+        if dynamic["trellis_dual_input_a"]:
+            from b12x.moe._shared.kernels.w4a8_trellis_rotation import (
+                compile_trellis_dual_input_quant,
+                compile_trellis_output_hadamard,
+            )
+
+            launches.append(
+                compile_trellis_dual_input_quant(plan.device.index, plan.k)
+            )
+            launches.append(
+                compile_trellis_output_hadamard(plan.device.index, plan.k)
+            )
         if caps.output_layout == "routes":
             from b12x.moe._shared.kernels.raw_route_sum import compile_raw_route_sum
 
